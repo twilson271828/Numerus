@@ -1,6 +1,8 @@
 #include "../include/BigInt.hpp"
 #include <fstream>
 #include <gtest/gtest.h>
+#include <limits>
+#include <sstream>
 
 class BigIntTest : public ::testing::Test {
 public:
@@ -65,7 +67,8 @@ TEST_F(BigIntTest, ConstructorTests) {
   BigInt z10("&&3434324");
 
   EXPECT_EQ(z1, nan1);
-  EXPECT_NE(z2, nan1);
+  EXPECT_EQ(z2, nan1);
+  EXPECT_EQ(z2.get_sign(), UNDEFINED);
   EXPECT_EQ(z1.get_sign(), UNDEFINED);
   EXPECT_EQ(z9, nan1);
   EXPECT_EQ(z9.get_sign(), UNDEFINED);
@@ -614,6 +617,218 @@ TEST_F(BigIntTest, GetNumerusPtrTest) {
   std::unique_ptr<std::vector<uint8_t>> v = z.numerus_ptr();
   std::vector<uint8_t> v1 = {2, 3, 4, 3, 2, 4, 3, 2, 4, 2, 3, 4};
   EXPECT_EQ(*v, v1);
+}
+
+// ============================================================================
+// Regression tests for Step 1 bug fixes
+// ============================================================================
+
+TEST_F(BigIntTest, RegressionMultiplicationSignsAndConst) {
+  const BigInt pos("271828453454345545545545");
+  const BigInt neg("-314159453453523442343");
+  const BigInt expected_neg("-85397478370333732998963744994908858288011935");
+  const BigInt expected_pos("85397478370333732998963744994908858288011935");
+
+  // Previously POS * NEG returned POS due to duplicated condition in operator*
+  EXPECT_EQ(pos * neg, expected_neg);
+  EXPECT_EQ(neg * pos, expected_neg);
+  EXPECT_EQ(neg * neg, BigInt("98696162194216562343991349512644445329649"));
+  EXPECT_EQ(pos * BigInt("314159453453523442343"), expected_pos);
+  EXPECT_EQ(pos * BigInt(0), BigInt(0));
+  EXPECT_EQ(neg * BigInt(0), BigInt(0));
+  EXPECT_EQ(BigInt(0) * neg, BigInt(0));
+}
+
+TEST_F(BigIntTest, RegressionSubtractionAllSignCombinations) {
+  BigInt a("4324432423432");
+  BigInt b("23245");
+  BigInt ma("-4324432423432");
+  BigInt mb("-23245");
+
+  // Previously (-a) - (+b) fell through to an empty branch and returned _NULL
+  EXPECT_EQ(ma - b, BigInt("-4324432446677"));
+  EXPECT_EQ(mb - a, BigInt("-4324432446677"));
+  EXPECT_EQ(BigInt("-5") - BigInt("3"), BigInt("-8"));
+  EXPECT_EQ(BigInt("0") - BigInt("42"), BigInt("-42"));
+  EXPECT_EQ(BigInt("0") - BigInt("-42"), BigInt("42"));
+  EXPECT_EQ(BigInt("-42") - BigInt("0"), BigInt("-42"));
+  EXPECT_EQ(BigInt("NaN") - BigInt("1"), BigInt("NaN"));
+  EXPECT_EQ(BigInt("1") - BigInt("NaN"), BigInt("NaN"));
+}
+
+TEST_F(BigIntTest, RegressionAdditionEdgeCases) {
+  EXPECT_EQ(BigInt("99999999999999999999") + BigInt("1"),
+            BigInt("100000000000000000000"));
+  EXPECT_EQ(BigInt("-99999999999999999999") + BigInt("-1"),
+            BigInt("-100000000000000000000"));
+  EXPECT_EQ(BigInt("0005") + BigInt("0003"), BigInt("8"));
+  EXPECT_EQ(BigInt("-0") + BigInt("0"), BigInt("0"));
+  EXPECT_EQ(BigInt("NaN") + BigInt("1"), BigInt("NaN"));
+  EXPECT_EQ(BigInt() + BigInt("1"), BigInt());
+}
+
+TEST_F(BigIntTest, RegressionDivisionAndModulo) {
+  // Previously operator/ called divmod(to_long()) (a base-10 shift!)
+  EXPECT_EQ(BigInt(100) / BigInt(2), BigInt(50));
+  EXPECT_EQ(BigInt(100) / 2L, BigInt(50));
+  EXPECT_EQ(BigInt(100) / BigInt(50), BigInt(2));
+  EXPECT_EQ(BigInt(999) / BigInt(10), BigInt(99));
+  EXPECT_EQ(BigInt(999) % BigInt(10), BigInt(9));
+
+  // Large divisor exceeding LONG_MAX (previously overflowed to_long())
+  BigInt big_a("1234567890123456789012345678901234567890");
+  BigInt big_b("98765432109876543210987654321");
+  divmod10 dm = big_a.div(big_b);
+  EXPECT_EQ(dm.quotient, BigInt("12499999886"));
+  EXPECT_EQ(dm.remainder, BigInt("9259259400925925941327160484"));
+  EXPECT_EQ(dm.quotient * big_b + dm.remainder, big_a);
+  EXPECT_EQ(big_a / big_b, dm.quotient);
+  EXPECT_EQ(big_a % big_b, dm.remainder);
+
+  // Signed division & modulo (C++ truncate-toward-zero semantics)
+  EXPECT_EQ(BigInt(-7) / BigInt(2), BigInt(-3));
+  EXPECT_EQ(BigInt(-7) % BigInt(2), BigInt(-1));
+  EXPECT_EQ(BigInt(7) / BigInt(-2), BigInt(-3));
+  EXPECT_EQ(BigInt(7) % BigInt(-2), BigInt(1));
+  EXPECT_EQ(BigInt(-7) / BigInt(-2), BigInt(3));
+  EXPECT_EQ(BigInt(-7) % BigInt(-2), BigInt(-1));
+
+  // Divisor > dividend
+  EXPECT_EQ(BigInt(5) / BigInt(10), BigInt(0));
+  EXPECT_EQ(BigInt(5) % BigInt(10), BigInt(5));
+  EXPECT_EQ(BigInt(-5) / BigInt(10), BigInt(0));
+  EXPECT_EQ(BigInt(-5) % BigInt(10), BigInt(-5));
+
+  // Division by zero returns NaN instead of crashing
+  EXPECT_EQ(BigInt(42) / BigInt(0), BigInt("NaN"));
+  EXPECT_EQ(BigInt(42) % BigInt(0), BigInt("NaN"));
+}
+
+TEST_F(BigIntTest, RegressionSqrtBigInt) {
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt(0)), BigInt(0));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt(1)), BigInt(1));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt(2)), BigInt(1));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt(3)), BigInt(1));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt(4)), BigInt(2));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt(8)), BigInt(2));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt(9)), BigInt(3));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt(99)), BigInt(9));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt(100)), BigInt(10));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt(101)), BigInt(10));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt("1000000000000000000000000")),
+            BigInt("1000000000000"));
+
+  BigInt big("1234567890123456789012345678901234567890");
+  BigInt r = BigInt::sqrt_bigint(big);
+  EXPECT_LE(r * r, big);
+  EXPECT_GT((r + BigInt(1)) * (r + BigInt(1)), big);
+
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt(-4)), BigInt("NaN"));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt("NaN")), BigInt("NaN"));
+}
+
+TEST_F(BigIntTest, RegressionZeroLeadingZerosAndNaNComparisons) {
+  // Previously OOB reads in trim_zeros() and operator<<
+  BigInt all_zeros;
+  all_zeros.setNumerus({0, 0, 0});
+  all_zeros.set_sign(POS);
+  BigInt trimmed = all_zeros.trim_zeros();
+  EXPECT_EQ(trimmed, BigInt(0));
+  EXPECT_EQ(trimmed.size(), 1);
+
+  std::ostringstream oss;
+  oss << all_zeros;
+  EXPECT_EQ(oss.str(), "0");
+
+  // Negative zero normalization
+  BigInt neg_zero("-0");
+  EXPECT_EQ(neg_zero, BigInt(0));
+  EXPECT_EQ(neg_zero.to_string(), "0");
+  oss.str("");
+  oss << neg_zero;
+  EXPECT_EQ(oss.str(), "0");
+
+  // Leading zeros must not break ordering
+  EXPECT_TRUE(BigInt("0001") < BigInt("99"));
+  EXPECT_TRUE(BigInt("000271828") == BigInt("271828"));
+
+  // NaN comparisons must all be false
+  BigInt nan("NaN");
+  BigInt five("5");
+  EXPECT_FALSE(nan < five);
+  EXPECT_FALSE(nan <= five);
+  EXPECT_FALSE(nan > five);
+  EXPECT_FALSE(nan >= five);
+  EXPECT_FALSE(five < nan);
+  EXPECT_FALSE(five <= nan);
+  EXPECT_FALSE(five > nan);
+  EXPECT_FALSE(five >= nan);
+}
+
+TEST_F(BigIntTest, RegressionLongLimitsAndConversions) {
+  const long lmin = std::numeric_limits<long>::min();
+  const long lmax = std::numeric_limits<long>::max();
+
+  BigInt bmin(lmin);
+  BigInt bmax(lmax);
+
+  EXPECT_EQ(bmin.to_long(), lmin);
+  EXPECT_EQ(bmax.to_long(), lmax);
+  EXPECT_EQ(bmin.to_string(), std::to_string(lmin));
+  EXPECT_EQ(bmax.to_string(), std::to_string(lmax));
+
+  BigInt neg("-123456789");
+  EXPECT_EQ(neg.to_long(), -123456789L);
+  EXPECT_EQ(neg.to_string(), "-123456789");
+
+  EXPECT_EQ(BigInt("NaN").to_string(), "NaN");
+  EXPECT_EQ(BigInt().to_string(), "_NULL");
+}
+
+TEST_F(BigIntTest, RegressionDivmodSplitKaratsubaAndSSA) {
+  // Previously divmod wrote out-of-bounds at quotient[d]
+  divmod10 s1 = BigInt("123456789").divmod(4);
+  EXPECT_EQ(s1.quotient, BigInt("12345"));
+  EXPECT_EQ(s1.remainder, BigInt("6789"));
+
+  divmod10 s2 = BigInt("100005").divmod(4);
+  EXPECT_EQ(s2.quotient, BigInt("10"));
+  EXPECT_EQ(s2.remainder, BigInt("5"));
+
+  // split_number when size is exact multiple of m (previously prepended NaN)
+  auto parts = internal::BigIntHelper::split_number(BigInt("12345678"), 4);
+  ASSERT_EQ(parts.size(), 2u);
+  EXPECT_EQ(parts[0], BigInt("1234"));
+  EXPECT_EQ(parts[1], BigInt("5678"));
+
+  // Karatsuba with negative numbers and leading zeros
+  EXPECT_EQ(internal::BigIntHelper::karatsuba(BigInt("-123456789012"),
+                                              BigInt("987654321098")),
+            BigInt("-121932631136585886175176"));
+  EXPECT_EQ(internal::BigIntHelper::karatsuba(BigInt("0"), BigInt("999999999")),
+            BigInt(0));
+
+  // Schonhage_Strassen with signed & invalid strings
+  EXPECT_EQ(internal::BigIntHelper::Schonhage_Strassen("-12345", "67890"),
+            BigInt("-838102050"));
+  EXPECT_EQ(internal::BigIntHelper::Schonhage_Strassen("-12345", "-67890"),
+            BigInt("838102050"));
+  EXPECT_EQ(internal::BigIntHelper::Schonhage_Strassen("0", "987654321"),
+            BigInt(0));
+  EXPECT_EQ(internal::BigIntHelper::Schonhage_Strassen("abc", "123"),
+            BigInt("NaN"));
+}
+
+TEST_F(BigIntTest, RegressionIncrementDecrementChaining) {
+  BigInt z(-1);
+  EXPECT_EQ(++z, BigInt(0));
+  EXPECT_EQ(++z, BigInt(1));
+  EXPECT_EQ(z++, BigInt(1));
+  EXPECT_EQ(z, BigInt(2));
+  EXPECT_EQ(--z, BigInt(1));
+  EXPECT_EQ(z--, BigInt(1));
+  EXPECT_EQ(z, BigInt(0));
+  EXPECT_EQ(--z, BigInt(-1));
 }
 
 int main(int argc, char **argv) {

@@ -1,6 +1,9 @@
+#pragma once
+
 #include <bitset>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -8,11 +11,8 @@
 #include <typeinfo>
 #include <vector>
 
-#include <complex>
-#include <cmath>
-
 using cd = std::complex<double>;
-const double PI = acos(-1);
+inline const double PI = std::acos(-1.0);
 
 enum SIGN { POS, NEG, UNDEFINED, _NULL };
 
@@ -26,15 +26,15 @@ private:
 
   SIGN sign;
 
-
 public:
   BigInt();
   BigInt trim_zeros() const;
   /// @brief
   /// @param c
-  BigInt(const std::string c);
+  BigInt(const std::string &c);
 
-  BigInt(const BigInt &num);
+  BigInt(const BigInt &num) = default;
+  BigInt(BigInt &&num) noexcept = default;
 
   BigInt(const long &num);
 
@@ -42,9 +42,7 @@ public:
   BigInt(const std::vector<BigInt> &v, SIGN s = POS);
   void setNumerus(const std::vector<uint8_t> &source);
   BigInt(const std::vector<uint8_t> &num, SIGN s = POS);
-  //BigInt Schonhage_Strassen(BigInt &x, BigInt &y) const;
-  //BigInt karatsuba(BigInt &x, BigInt &y) const;
-  BigInt sqrt_bigint(const BigInt& n);
+  static BigInt sqrt_bigint(const BigInt &n);
   BigInt lshift(const int n) const;
   BigInt shift_n(const int n, bool add_to_front = false) const;
   divmod10 divmod(const long n) const;
@@ -56,7 +54,7 @@ public:
   BigInt abs() const;
   SIGN get_sign() const;
   void set_sign(SIGN x);
-  std::unique_ptr<std::vector<uint8_t>> numerus_ptr();
+  std::unique_ptr<std::vector<uint8_t>> numerus_ptr() const;
   std::vector<uint8_t> getNumerus() const;
   bool is_digit(char c) const;
   long to_long() const;
@@ -65,9 +63,8 @@ public:
   /// @brief
   void insert(const uint8_t &val, const int &ix);
 
-  BigInt operator*(const BigInt &num);
+  BigInt operator*(const BigInt &num) const;
   BigInt operator/(const long n) const;
-  
 
   divmod10 div(const BigInt &num) const;
 
@@ -85,20 +82,24 @@ public:
 
   bool operator!=(const BigInt &num) const;
 
-  BigInt& operator=(const BigInt& other);
-  
+  BigInt &operator=(const BigInt &other) = default;
+  BigInt &operator=(BigInt &&other) noexcept = default;
+
   bool operator==(const BigInt &num) const;
 
-  void operator++();
+  BigInt &operator++();
+  BigInt operator++(int);
 
-  void operator--();
+  BigInt &operator--();
+  BigInt operator--(int);
 
   split split_it(int m) const;
 
   friend std::ostream &operator<<(std::ostream &out, const BigInt &num);
 };
 
-BigInt operator/(const BigInt& a, const BigInt& b);
+BigInt operator/(const BigInt &a, const BigInt &b);
+BigInt operator%(const BigInt &a, const BigInt &b);
 
 struct split {
   BigInt xleft;
@@ -118,13 +119,13 @@ inline std::ostream &operator<<(std::ostream &os, const divmod10 &d) {
 }
 
 namespace internal {
-    struct BigIntHelper {
-        static divmod10 burnikel_ziegler(BigInt const &x, const BigInt &y);
-        static std::vector<BigInt> split_number(const BigInt x, const int m);
-        static BigInt vsub(BigInt &x, BigInt &y);
-        static BigInt vadd(BigInt &x, BigInt &y);
-        static BigInt vmult(BigInt &x, BigInt &y);
-        static BigInt karatsuba(BigInt &x, BigInt &y);
-        static BigInt Schonhage_Strassen(const std::string& x, const std::string& y);
-    };
-}
+struct BigIntHelper {
+  static divmod10 burnikel_ziegler(const BigInt &x, const BigInt &y);
+  static std::vector<BigInt> split_number(const BigInt &x, const int m);
+  static BigInt vsub(const BigInt &x, const BigInt &y);
+  static BigInt vadd(const BigInt &x, const BigInt &y);
+  static BigInt vmult(const BigInt &x, const BigInt &y);
+  static BigInt karatsuba(const BigInt &x, const BigInt &y);
+  static BigInt Schonhage_Strassen(const std::string &x, const std::string &y);
+};
+} // namespace internal

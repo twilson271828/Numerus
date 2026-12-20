@@ -1,38 +1,182 @@
 #include "../include/BigInt.hpp"
 #include "../include/maths.h"
-#include <stdio.h>
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+
+bool is_invalid_sign(SIGN s) { return s == UNDEFINED || s == _NULL; }
+
+size_t first_nonzero_idx(const BigInt &x) {
+  const size_t n = static_cast<size_t>(x.size());
+  size_t i = 0;
+  while (i < n && x[static_cast<int>(i)] == 0) {
+    ++i;
+  }
+  return i;
+}
+
+bool is_zero_mag(const BigInt &x) {
+  return first_nonzero_idx(x) == static_cast<size_t>(x.size());
+}
+
+int compare_abs(const BigInt &a, const BigInt &b) {
+  const size_t na = static_cast<size_t>(a.size());
+  const size_t nb = static_cast<size_t>(b.size());
+  const size_t ia = first_nonzero_idx(a);
+  const size_t ib = first_nonzero_idx(b);
+  const size_t la = na - ia;
+  const size_t lb = nb - ib;
+
+  if (la != lb) {
+    return la < lb ? -1 : 1;
+  }
+  for (size_t k = 0; k < la; ++k) {
+    const int da = a[static_cast<int>(ia + k)];
+    const int db = b[static_cast<int>(ib + k)];
+    if (da != db) {
+      return da < db ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+int compare_valid(const BigInt &a, const BigInt &b) {
+  const bool az = is_zero_mag(a);
+  const bool bz = is_zero_mag(b);
+  if (az && bz) {
+    return 0;
+  }
+  if (az) {
+    return b.get_sign() == NEG ? 1 : -1;
+  }
+  if (bz) {
+    return a.get_sign() == NEG ? -1 : 1;
+  }
+  if (a.get_sign() != b.get_sign()) {
+    return a.get_sign() == NEG ? -1 : 1;
+  }
+  const int cmp = compare_abs(a, b);
+  return a.get_sign() == NEG ? -cmp : cmp;
+}
+
+BigInt schoolbook_mult_abs(const BigInt &a, const BigInt &b) {
+  const size_t ia = first_nonzero_idx(a);
+  const size_t ib = first_nonzero_idx(b);
+  const size_t n = static_cast<size_t>(a.size()) - ia;
+  const size_t m = static_cast<size_t>(b.size()) - ib;
+  if (n == 0 || m == 0) {
+    return BigInt(0L);
+  }
+
+  std::vector<uint64_t> acc(n + m, 0);
+  for (size_t i = n; i-- > 0;) {
+    const uint64_t ai = static_cast<uint64_t>(a[static_cast<int>(ia + i)]);
+    for (size_t j = m; j-- > 0;) {
+      acc[i + j + 1] += ai * static_cast<uint64_t>(b[static_cast<int>(ib + j)]);
+    }
+  }
+
+  for (size_t k = n + m - 1; k > 0; --k) {
+    acc[k - 1] += acc[k] / 10;
+    acc[k] %= 10;
+  }
+
+  size_t start = 0;
+  while (start + 1 < acc.size() && acc[start] == 0) {
+    ++start;
+  }
+
+  std::vector<uint8_t> digits;
+  digits.reserve(acc.size() - start);
+  for (size_t k = start; k < acc.size(); ++k) {
+    digits.push_back(static_cast<uint8_t>(acc[k]));
+  }
+  return BigInt(digits, POS);
+}
+
+bool parse_unsigned_digits(const std::string &s, bool &is_neg, size_t &start) {
+  if (s.empty() || s == "NaN") {
+    return false;
+  }
+  is_neg = false;
+  start = 0;
+  if (s[0] == '-') {
+    is_neg = true;
+    start = 1;
+  } else if (s[0] == '+') {
+    start = 1;
+  }
+  if (start >= s.size()) {
+    return false;
+  }
+  for (size_t i = start; i < s.size(); ++i) {
+    if (s[i] < '0' || s[i] > '9') {
+      return false;
+    }
+  }
+  while (start + 1 < s.size() && s[start] == '0') {
+    ++start;
+  }
+  return true;
+}
+
+} // namespace
 
 BigInt internal::BigIntHelper::Schonhage_Strassen(const std::string &num1,
                                                   const std::string &num2) {
+  bool neg1 = false;
+  bool neg2 = false;
+  size_t start1 = 0;
+  size_t start2 = 0;
+  if (!parse_unsigned_digits(num1, neg1, start1) ||
+      !parse_unsigned_digits(num2, neg2, start2)) {
+    return BigInt("NaN");
+  }
+
+  const size_t len1 = num1.size() - start1;
+  const size_t len2 = num2.size() - start2;
+
+  if ((len1 == 1 && num1[start1] == '0') ||
+      (len2 == 1 && num2[start2] == '0')) {
+    return BigInt(0L);
+  }
+
   // 1. Determine size (Power of 2)
   // Result can have at most len1 + len2 digits
   size_t n = 1;
-  while (n < num1.size() + num2.size())
+  while (n < len1 + len2) {
     n <<= 1;
-
-  // 2. Precompute Roots (Expensive, do once per size)
-  // Note: In a real library, you'd cache these based on 'n'
-  std::vector<uint64_t> roots = precompute_roots(n);
-
-  // 3. Convert Strings to Polynomials (Integer Vectors)
-  // We process input in reverse order so index 0 is the 1s place
-  std::vector<uint64_t> a(n, 0), b(n, 0);
-
-// Parallel Parse is tricky due to string indexing, keeping it serial or simple
-// parallel
-#pragma omp parallel for
-  for (size_t i = 0; i < num1.size(); i++) {
-    a[i] = num1[num1.size() - 1 - i] - '0';
   }
 
-#pragma omp parallel for
-  for (size_t i = 0; i < num2.size(); i++) {
-    b[i] = num2[num2.size() - 1 - i] - '0';
+  // MOD = 998244353 = 119 * 2^23 + 1 supports transforms up to 2^23 elements
+  if (n > (1ULL << 23)) {
+    throw std::overflow_error(
+        "Schonhage_Strassen NTT length exceeds MOD = 998244353 limit (2^23)");
+  }
+
+  // 2. Precompute Roots
+  std::vector<uint64_t> roots = precompute_roots(static_cast<int>(n));
+
+  // 3. Convert Strings to Polynomials (Integer Vectors)
+  // Process input in reverse order so index 0 is the 1s place
+  std::vector<uint64_t> a(n, 0), b(n, 0);
+
+#pragma omp parallel for if (len1 >= 16384)
+  for (size_t i = 0; i < len1; i++) {
+    a[i] = static_cast<uint64_t>(num1[num1.size() - 1 - i] - '0');
+  }
+
+#pragma omp parallel for if (len2 >= 16384)
+  for (size_t i = 0; i < len2; i++) {
+    b[i] = static_cast<uint64_t>(num2[num2.size() - 1 - i] - '0');
   }
 
 // 4. Perform Forward NTT
-// We can run these two in parallel using sections
-#pragma omp parallel sections
+#pragma omp parallel sections if (n >= 16384)
   {
 #pragma omp section
     ntt(a, false, roots);
@@ -42,52 +186,47 @@ BigInt internal::BigIntHelper::Schonhage_Strassen(const std::string &num1,
   }
 
 // 5. Pointwise Multiplication (Convolution Theorem)
-#pragma omp parallel for schedule(static)
-  for (int i = 0; i < n; i++) {
+#pragma omp parallel for schedule(static) if (n >= 16384)
+  for (size_t i = 0; i < n; i++) {
     a[i] = mul(a[i], b[i]);
   }
 
   // 6. Perform Inverse NTT
   ntt(a, true, roots);
 
-  // 7. Carry Propagation (The "Schoolbook" cleanup)
-  // This step is inherently sequential because carry depends on previous result
-  std::vector<int> result;
-  result.reserve(n);
+  // 7. Carry Propagation
+  std::vector<uint8_t> rev_digits;
+  rev_digits.reserve(len1 + len2 + 1);
 
   uint64_t carry = 0;
-  for (int i = 0; i < n; i++) {
+  for (size_t i = 0; i < n; i++) {
     uint64_t val = a[i] + carry;
-    result.push_back(val % 10);
+    rev_digits.push_back(static_cast<uint8_t>(val % 10));
     carry = val / 10;
   }
 
-  // Handle remaining carry
   while (carry) {
-    result.push_back(carry % 10);
+    rev_digits.push_back(static_cast<uint8_t>(carry % 10));
     carry /= 10;
   }
 
-  // 8. Format Output
-  // Remove trailing zeros (which are leading zeros in the number)
-  while (result.size() > 1 && result.back() == 0) {
-    result.pop_back();
+  // 8. Format Output (remove trailing zeros in little-endian order)
+  while (rev_digits.size() > 1 && rev_digits.back() == 0) {
+    rev_digits.pop_back();
   }
 
-  // Convert back to string (reverse logic)
-  std::string res_str;
-  res_str.resize(result.size());
-
-#pragma omp parallel for
-  for (size_t i = 0; i < result.size(); i++) {
-    res_str[i] = result[result.size() - 1 - i] + '0';
+  std::reverse(rev_digits.begin(), rev_digits.end());
+  SIGN res_sign = (neg1 != neg2) ? NEG : POS;
+  if (rev_digits.size() == 1 && rev_digits[0] == 0) {
+    res_sign = POS;
   }
-  BigInt final_result(res_str);
-  return final_result;
+  return BigInt(rev_digits, res_sign);
 }
 
-BigInt operator/(const BigInt &a, const BigInt &b) {
-  return a.divmod(b.to_long()).quotient;
+BigInt operator/(const BigInt &a, const BigInt &b) { return a.div(b).quotient; }
+
+BigInt operator%(const BigInt &a, const BigInt &b) {
+  return a.div(b).remainder;
 }
 
 void BigInt::setNumerus(const std::vector<uint8_t> &source) {
@@ -95,341 +234,285 @@ void BigInt::setNumerus(const std::vector<uint8_t> &source) {
 }
 
 BigInt BigInt::sqrt_bigint(const BigInt &n) {
-  if (n == BigInt(0) || n == BigInt(1))
-    return n;
-
-  BigInt low(0);
-  BigInt high = n;
-  BigInt ans(0);
-
-  while (low <= high) {
-    BigInt mid = (low + high) / 2;
-    BigInt midsq = mid * mid;
-
-    if (midsq == n)
-      return mid;
-    else if (midsq < n) {
-      low = mid + BigInt(1);
-      ans = mid;
-    } else {
-      high = mid - BigInt(1);
-    }
+  if (is_invalid_sign(n.get_sign()) || n.get_sign() == NEG) {
+    return BigInt("NaN");
   }
 
-  return ans;
+  BigInt val = n.trim_zeros();
+  if (is_zero_mag(val) || val == BigInt(1L)) {
+    return val;
+  }
+
+  // Integer Newton's method starting from 10^ceil(digits/2) >= floor(sqrt(n))
+  const int half_digits = (val.size() + 1) / 2;
+  std::vector<uint8_t> init_digits(static_cast<size_t>(half_digits + 1), 0);
+  init_digits[0] = 1;
+  BigInt x(init_digits, POS);
+
+  while (true) {
+    BigInt next = (x + (val / x)) / 2L;
+    if (next >= x) {
+      return x;
+    }
+    x = std::move(next);
+  }
 }
 
-std::vector<uint8_t> BigInt::getNumerus() const {
-  std::vector<uint8_t> v = numerus;
-  return v;
-}
+std::vector<uint8_t> BigInt::getNumerus() const { return numerus; }
 
 std::vector<int> BigInt::to_list() const {
   std::vector<int> result;
-  for (auto x : numerus) {
-    result.push_back((int)x);
+  result.reserve(numerus.size());
+  for (uint8_t x : numerus) {
+    result.push_back(static_cast<int>(x));
   }
   return result;
 }
 
 long BigInt::to_long() const {
-  long result = 0;
-  for (int i = 0; i < numerus.size(); i++) {
-    result = result * 10 + numerus[i];
+  if (is_invalid_sign(sign) || numerus.empty()) {
+    return 0;
   }
-  return result;
+  unsigned long mag = 0;
+  for (uint8_t digit : numerus) {
+    mag = mag * 10UL + static_cast<unsigned long>(digit);
+  }
+  if (sign == NEG) {
+    if (mag == 0) {
+      return 0;
+    }
+    const unsigned long max_neg =
+        static_cast<unsigned long>(std::numeric_limits<long>::max()) + 1UL;
+    if (mag == max_neg) {
+      return std::numeric_limits<long>::min();
+    }
+    return -static_cast<long>(mag);
+  }
+  return static_cast<long>(mag);
 }
 
 BigInt BigInt::slice(int i, int j) const {
-  BigInt z;
-  z.set_sign(this->get_sign());
-
-  int d = (j - 1) + 1;
-  int ds = this->size() - 1;
-
-  if (d > ds) {
-
+  if (is_invalid_sign(sign) || numerus.empty()) {
     return BigInt("NaN");
   }
 
-  if (i > j) {
-
+  const int ds = this->size() - 1;
+  if (j > ds || i > j || j < 0) {
     return BigInt("NaN");
   }
-
-  if ((i < 0) || (j < 0)) {
-    if (i < 0) {
-      i = 0;
-    }
-    if (j < 0) {
-      return BigInt("NaN");
-    }
+  if (i < 0) {
+    i = 0;
   }
 
-  // Starting and Ending iterators
   auto start = this->numerus.begin() + i;
-  auto end = this->numerus.begin() + i + (j - i) + 1;
+  auto end = this->numerus.begin() + j + 1;
 
-  // To store the sliced vector
-  // std::vector<uint8_t> result(j - i + 1);
-  std::vector<uint8_t> result(j - i + 1);
-  z.numerus = result;
-
-  std::copy(start, end, z.numerus.begin());
-
-  return z;
+  std::vector<uint8_t> result(start, end);
+  return BigInt(result, this->get_sign());
 }
 
 split BigInt::split_it(int m) const {
   int n = this->size();
 
-  BigInt r;
-  BigInt c;
-
   split z;
-  if (n < m) {
+  if (is_invalid_sign(sign) || m <= 0 || n <= m) {
     z.xleft = BigInt("NaN");
     z.xright = BigInt("NaN");
-    z.m = m;
+    z.m = static_cast<size_t>(std::max(0, m));
     return z;
   }
   z.xright = this->slice(n - m, n - 1);
   z.xleft = this->slice(0, n - m - 1);
-  z.m = m;
+  z.m = static_cast<size_t>(m);
   return z;
 }
 
-BigInt internal::BigIntHelper::karatsuba(BigInt &x, BigInt &y) {
-
-  int n = x.size();
-  int m = y.size();
-
-  if (x.abs() < 10 && y.abs() < 10) {
-
-    int result = (int)x[0] * (int)y[0];
-
-    return BigInt(result);
+BigInt internal::BigIntHelper::karatsuba(const BigInt &x, const BigInt &y) {
+  if (is_invalid_sign(x.get_sign()) || is_invalid_sign(y.get_sign())) {
+    return BigInt("NaN");
   }
 
-  int k = std::max(n, m);
+  BigInt ax = x.abs().trim_zeros();
+  BigInt ay = y.abs().trim_zeros();
+  if (is_zero_mag(ax) || is_zero_mag(ay)) {
+    return BigInt(0L);
+  }
 
-  int k2 = std::floor(k / 2);
+  const int n = ax.size();
+  const int m = ay.size();
+  if (n <= 4 || m <= 4) {
+    BigInt prod = schoolbook_mult_abs(ax, ay);
+    if (x.get_sign() != y.get_sign() && !is_zero_mag(prod)) {
+      prod.set_sign(NEG);
+    }
+    return prod;
+  }
 
-  divmod10 dx = x.divmod(k2);
+  const int k = std::max(n, m);
+  const int k2 = k / 2;
 
-  divmod10 dy = y.divmod(k2);
-  BigInt x_high = dx.quotient;
-  BigInt x_low = dx.remainder;
-  BigInt y_high = dy.quotient;
-  BigInt y_low = dy.remainder;
+  divmod10 dx = ax.divmod(k2);
+  divmod10 dy = ay.divmod(k2);
+  BigInt &x_high = dx.quotient;
+  BigInt &x_low = dx.remainder;
+  BigInt &y_high = dy.quotient;
+  BigInt &y_low = dy.remainder;
 
   BigInt z0 = internal::BigIntHelper::karatsuba(x_low, y_low);
   BigInt c1 = x_low + x_high;
   BigInt c2 = y_low + y_high;
-
   BigInt z1 = internal::BigIntHelper::karatsuba(c1, c2);
-
   BigInt z2 = internal::BigIntHelper::karatsuba(x_high, y_high);
   BigInt z3 = z1 - z2 - z0;
 
   BigInt result = z2.lshift(2 * k2) + z3.lshift(k2) + z0;
-
+  if (x.get_sign() != y.get_sign() && !is_zero_mag(result)) {
+    result.set_sign(NEG);
+  }
   return result;
 }
 
 BigInt::BigInt(const std::vector<BigInt> &v, SIGN s) {
-
   std::vector<uint8_t> result;
-  std::vector<uint8_t> temp;
-
-  for (auto x : v) {
-    temp = x.getNumerus();
-    for (auto y : temp) {
-      result.push_back(y);
-    }
+  for (const auto &x : v) {
+    const auto temp = x.getNumerus();
+    result.insert(result.end(), temp.begin(), temp.end());
   }
-  BigInt z(result, s);
-
-  *this = z;
+  numerus = std::move(result);
+  sign = s;
+  if ((sign == NEG) && is_zero_mag(*this)) {
+    sign = POS;
+  }
 }
 
 BigInt::BigInt(const std::vector<int> &v, SIGN s) {
-
-  std::vector<uint8_t> result;
-  for (auto x : v) {
-    result.push_back((uint8_t)x);
+  numerus.reserve(v.size());
+  for (int x : v) {
+    numerus.push_back(static_cast<uint8_t>(x));
   }
-  numerus = result;
   sign = s;
+  if ((sign == NEG) && is_zero_mag(*this)) {
+    sign = POS;
+  }
 }
 
-BigInt::BigInt() {
-  sign = _NULL;
-  std::vector<uint8_t> v;
-  numerus = v;
-}
+BigInt::BigInt() : numerus(), sign(_NULL) {}
 
-BigInt::BigInt(const std::vector<uint8_t> &num, SIGN s) {
-  numerus = num;
-  sign = s;
-}
-
-BigInt::BigInt(const BigInt &num) {
-  numerus = num.numerus;
-  sign = num.sign;
+BigInt::BigInt(const std::vector<uint8_t> &num, SIGN s)
+    : numerus(num), sign(s) {
+  if ((sign == NEG) && is_zero_mag(*this)) {
+    sign = POS;
+  }
 }
 
 BigInt::BigInt(const long &num) {
-  BigInt z;
-
-  long x = num;
-  if (x < 0) {
-    x *= -1;
-    z.sign = NEG;
+  unsigned long x = 0;
+  if (num < 0) {
+    sign = NEG;
+    // Avoid signed overflow UB on LONG_MIN
+    x = static_cast<unsigned long>(-(num + 1L)) + 1UL;
   } else {
-    z.sign = POS;
+    sign = POS;
+    x = static_cast<unsigned long>(num);
   }
 
   if (x == 0) {
-    z.insert(0, 0);
+    numerus.push_back(0);
+    return;
   }
 
   while (x > 0) {
-    z.insert(x % 10, 0);
-    x /= 10;
+    numerus.push_back(static_cast<uint8_t>(x % 10UL));
+    x /= 10UL;
   }
-
-  *this = z;
+  std::reverse(numerus.begin(), numerus.end());
 }
 
 BigInt BigInt::trim_zeros() const {
-  int n = numerus.size();
-  BigInt z = *this;
-  std::vector<uint8_t> numerus = z.getNumerus();
-
-  if (n == 0 || n == 1) {
+  if (is_invalid_sign(sign) || numerus.empty()) {
     return *this;
   }
-  int i = 0;
-  while (numerus[i] == 0) {
-    i++;
+  const size_t n = numerus.size();
+  size_t i = 0;
+  while (i + 1 < n && numerus[i] == 0) {
+    ++i;
   }
-  if (i > 0) {
 
-    numerus.erase(numerus.begin(), numerus.begin() + i);
-    z.setNumerus(numerus);
+  BigInt z;
+  z.numerus.assign(numerus.begin() + static_cast<std::ptrdiff_t>(i),
+                   numerus.end());
+  z.sign = sign;
+  if (z.sign == NEG && z.numerus.size() == 1 && z.numerus[0] == 0) {
+    z.sign = POS;
   }
   return z;
 }
 
-bool BigInt::is_digit(char ch) const {
+bool BigInt::is_digit(char ch) const { return ch >= '0' && ch <= '9'; }
 
-  return (int(ch) >= int('0') && int(ch) <= int('9'));
-}
-
-BigInt::BigInt(const std::string c) {
-  sign = POS;
-  char ch;
-  int n = c.size();
-  if (n == 0 || c == "NaN") {
+BigInt::BigInt(const std::string &c) {
+  bool is_neg = false;
+  size_t start = 0;
+  if (!parse_unsigned_digits(c, is_neg, start)) {
+    numerus.clear();
     sign = UNDEFINED;
     return;
   }
 
-  ch = c[0];
-
-  if (n == 1) {
-    if (!is_digit(ch)) {
-      sign = UNDEFINED;
-      return;
-    } else {
-      uint8_t x = int(ch) - int('0');
-      numerus.push_back(x);
-      return;
-    }
+  numerus.reserve(c.size() - start);
+  for (size_t i = start; i < c.size(); ++i) {
+    numerus.push_back(static_cast<uint8_t>(c[i] - '0'));
   }
-
-  if (int(ch) != 45 && int(ch) != 43 && !is_digit(ch)) {
-    sign = UNDEFINED;
-
-    return;
-  }
-  if (int(ch) == 45) {
-    sign = NEG;
-  }
-  if (int(ch) == 43) {
+  sign = is_neg ? NEG : POS;
+  if (numerus.size() == 1 && numerus[0] == 0) {
     sign = POS;
   }
-  if (is_digit(ch) && int(ch) != 45 && int(ch) != 43) {
-    uint8_t x = int(ch) - int('0');
-    numerus.push_back(x);
-  }
-
-  for (int i = 1; i < n; i++) {
-    ch = c[i];
-    if (is_digit(ch)) {
-      uint8_t x = int(ch) - int('0');
-      numerus.push_back(x);
-    } else {
-      sign = UNDEFINED;
-      return;
-    }
-  }
 }
 
+// Base-10^n digit split used by Karatsuba (returns {x / 10^n, x % 10^n})
 divmod10 BigInt::divmod(const long n) const {
-  BigInt z = *this;
+  if (is_invalid_sign(sign) || n < 0) {
+    return divmod10{BigInt("NaN"), BigInt("NaN")};
+  }
 
-  divmod10 result;
-  int m = z.size();
+  BigInt z = this->trim_zeros();
+  if (n == 0) {
+    return divmod10{z, BigInt(0L)};
+  }
+
+  const long m = static_cast<long>(z.size());
   if (m <= n) {
-
-    return divmod10{BigInt("0"), BigInt(z)};
+    return divmod10{BigInt(0L), z};
   }
 
-  int d = m - n;
+  const size_t d = static_cast<size_t>(m - n);
+  std::vector<uint8_t> quotient(z.numerus.begin(),
+                                z.numerus.begin() + static_cast<std::ptrdiff_t>(d));
+  std::vector<uint8_t> remainder(z.numerus.begin() + static_cast<std::ptrdiff_t>(d),
+                                 z.numerus.end());
 
-  std::vector<uint8_t> quotient(d);
-  std::vector<uint8_t> remainder(n);
-  for (int i = 0; i <= d; i++) {
-    quotient[i] = z[i];
-  }
-
-  for (int i = d; i < m; i++) {
-    int j = i - d;
-    remainder[j] = z[i];
-  }
-
-  if (remainder.size() > 1 && remainder[0] == 0) {
-    remainder.erase(remainder.begin());
-  }
-  BigInt q(quotient);
-  BigInt r(remainder);
-
-  result.quotient = q;
-  result.remainder = r;
-
-  return result;
+  BigInt q(quotient, z.sign);
+  BigInt r(remainder, z.sign);
+  return divmod10{q.trim_zeros(), r.trim_zeros()};
 }
 
-// add_to_front = true
 BigInt BigInt::lshift(const int n) const {
-  BigInt z = *this;
-  if (z == 0) {
+  if (is_invalid_sign(sign) || n <= 0) {
+    return *this;
+  }
+  BigInt z = this->trim_zeros();
+  if (is_zero_mag(z)) {
     return z;
   }
-  for (int i = 0; i < n; i++) {
-    uint8_t b = 0;
-    z.numerus.push_back(b);
-  }
+  z.numerus.insert(z.numerus.end(), static_cast<size_t>(n), 0);
   return z;
 }
 
-std::unique_ptr<std::vector<uint8_t>> BigInt::numerus_ptr() {
+std::unique_ptr<std::vector<uint8_t>> BigInt::numerus_ptr() const {
   return std::make_unique<std::vector<uint8_t>>(numerus);
 }
 
-int BigInt::operator[](const int i) const { return (int)numerus[i]; }
+int BigInt::operator[](const int i) const { return static_cast<int>(numerus[i]); }
 
 void BigInt::set_sign(SIGN x) { sign = x; }
 
@@ -443,10 +526,9 @@ BigInt BigInt::abs() const {
 
 SIGN BigInt::get_sign() const { return sign; }
 
-int BigInt::size() const { return numerus.size(); }
+int BigInt::size() const { return static_cast<int>(numerus.size()); }
 
 std::ostream &operator<<(std::ostream &out, const BigInt &num) {
-
   if (num.sign == UNDEFINED) {
     out << "NaN";
     return out;
@@ -457,31 +539,29 @@ std::ostream &operator<<(std::ostream &out, const BigInt &num) {
     return out;
   }
 
-  if (num.sign == NEG) {
-    out << "-";
-  }
-  size_t n = num.size();
-
-  int i = 0;
-  if (n == 1 && num[0] == 0) {
-    out << static_cast<int>(num[0]);
+  const size_t n = num.numerus.size();
+  if (n == 0) {
+    out << '0';
     return out;
   }
 
-  if (num[i] == 0) {
+  size_t i = 0;
+  while (i < n && num.numerus[i] == 0) {
+    ++i;
+  }
 
-    while (num[i] == 0 && i < n) {
-      // out << static_cast<int>(num[i]);
-      ++i;
-    }
-    while (i < n) {
-      out << static_cast<int>(num[i]);
-      i++;
-    }
-  } else {
-    for (auto x : num.numerus) {
-      out << (int)(x);
-    }
+  if (i == n) {
+    out << '0';
+    return out;
+  }
+
+  if (num.sign == NEG) {
+    out << '-';
+  }
+
+  while (i < n) {
+    out << static_cast<int>(num.numerus[i]);
+    ++i;
   }
 
   return out;
@@ -491,624 +571,392 @@ void BigInt::insert(const uint8_t &val, const int &ix) {
   numerus.insert(numerus.begin() + ix, val);
 }
 
-BigInt internal::BigIntHelper::vadd(BigInt &x, BigInt &y) {
-  BigInt z;
+BigInt internal::BigIntHelper::vadd(const BigInt &x, const BigInt &y) {
+  const size_t ia = first_nonzero_idx(x);
+  const size_t ib = first_nonzero_idx(y);
+  const size_t la = static_cast<size_t>(x.size()) - ia;
+  const size_t lb = static_cast<size_t>(y.size()) - ib;
+  const size_t max_len = std::max(la, lb);
 
-  int n = x.size();
-  int m = y.size();
-  int k = std::max(n, m);
-  if (n != m) {
-    if (n > m) {
-      int d = n - m;
-      y = y.shift_n(d, true);
-    } else {
-      int d = m - n;
-      x = x.shift_n(d, true);
-    }
+  if (max_len == 0) {
+    return BigInt(0L);
   }
 
-  std::vector<uint8_t> x_numerus = x.getNumerus();
-  std::vector<uint8_t> y_numerus = y.getNumerus();
+  std::vector<uint8_t> rev;
+  rev.reserve(max_len + 1);
 
-  int c = 0;
-  int tot = 0;
-
-  for (int i = k - 1; i >= 0; i--) {
-    tot = x_numerus[i] + y_numerus[i] + c;
-
+  int carry = 0;
+  for (size_t k = 0; k < max_len; ++k) {
+    const int da =
+        (k < la) ? x[static_cast<int>(static_cast<size_t>(x.size()) - 1 - k)]
+                 : 0;
+    const int db =
+        (k < lb) ? y[static_cast<int>(static_cast<size_t>(y.size()) - 1 - k)]
+                 : 0;
+    const int tot = da + db + carry;
     if (tot >= 10) {
-      c = 1;
-
-      z.insert(tot % 10, 0);
-
-      if (i == 0) {
-        z.insert(c, 0);
-      }
+      rev.push_back(static_cast<uint8_t>(tot - 10));
+      carry = 1;
     } else {
-      c = 0;
-      z.insert(tot, 0);
+      rev.push_back(static_cast<uint8_t>(tot));
+      carry = 0;
     }
   }
-  z.set_sign(POS);
-  return z;
+  if (carry > 0) {
+    rev.push_back(static_cast<uint8_t>(carry));
+  }
+
+  std::reverse(rev.begin(), rev.end());
+  return BigInt(rev, POS);
 }
 
 std::string BigInt::to_string() const {
+  if (sign == UNDEFINED) {
+    return "NaN";
+  }
+  if (sign == _NULL) {
+    return "_NULL";
+  }
+  const size_t n = numerus.size();
+  size_t i = 0;
+  while (i < n && numerus[i] == 0) {
+    ++i;
+  }
+  if (i == n) {
+    return "0";
+  }
+
   std::string result;
-  for (auto x : this->numerus) {
-    result += std::to_string(x);
+  result.reserve((sign == NEG ? 1 : 0) + (n - i));
+  if (sign == NEG) {
+    result.push_back('-');
+  }
+  for (; i < n; ++i) {
+    result.push_back(static_cast<char>('0' + numerus[i]));
   }
   return result;
 }
 
-void BigInt::print() const {
-  for (auto x : this->numerus) {
-    std::cout << (int)(x);
+void BigInt::print() const { std::cout << *this << "\n"; }
+
+BigInt internal::BigIntHelper::vsub(const BigInt &x, const BigInt &y) {
+  // Always subtract smaller magnitude from larger magnitude to prevent borrow
+  // underflow even if called directly.
+  const bool swapped = compare_abs(x, y) < 0;
+  const BigInt &a = swapped ? y : x;
+  const BigInt &b = swapped ? x : y;
+
+  const size_t ia = first_nonzero_idx(a);
+  const size_t ib = first_nonzero_idx(b);
+  const size_t la = static_cast<size_t>(a.size()) - ia;
+  const size_t lb = static_cast<size_t>(b.size()) - ib;
+
+  if (la == 0) {
+    return BigInt(0L);
   }
-  std::cout << "\n";
-}
-BigInt internal::BigIntHelper::vsub(BigInt &x, BigInt &y) {
 
-  int n = x.size();
-  int m = y.size();
-  int k = std::max(n, m);
+  std::vector<uint8_t> rev;
+  rev.reserve(la);
 
-  std::vector<uint8_t> result(k);
-  std::fill(result.begin(), result.end(), uint8_t(0));
-  std::vector<uint8_t> x_numerus = x.getNumerus();
-  std::vector<uint8_t> y_numerus = y.getNumerus();
-
-  int carry = 0;
-  for (int i = k - 1; i >= 0; i--) {
-
-    int diff = (int)x_numerus[i] - (int)y_numerus[i] - carry;
-
+  int borrow = 0;
+  for (size_t k = 0; k < la; ++k) {
+    const int da = a[static_cast<int>(static_cast<size_t>(a.size()) - 1 - k)];
+    const int db =
+        (k < lb) ? b[static_cast<int>(static_cast<size_t>(b.size()) - 1 - k)]
+                 : 0;
+    int diff = da - db - borrow;
     if (diff < 0) {
-      carry = 1;
-      int j = i - 1;
-      while ((int)x_numerus[j] == 0) {
-        x_numerus[j] = 10 - carry;
-        j--;
-      }
-      x_numerus[j] -= carry;
       diff += 10;
-      carry = 0;
+      borrow = 1;
     } else {
-      carry = 0;
+      borrow = 0;
     }
-
-    result[i] = diff;
+    rev.push_back(static_cast<uint8_t>(diff));
   }
 
-  int i = 0;
-  // Remove any leading zeros
-  while (result[i] == 0) {
-    i++;
+  while (rev.size() > 1 && rev.back() == 0) {
+    rev.pop_back();
   }
-  if (i > 0) {
-    result.erase(result.begin(), result.begin() + i);
-  }
-
-  BigInt z(result);
-  return z;
+  std::reverse(rev.begin(), rev.end());
+  return BigInt(rev, POS);
 }
 
-BigInt internal::BigIntHelper::vmult(BigInt &x, BigInt &y) {
-  const int gmp_threshold1 = 2000;
-  const int gmp_threshold2 = 100000;
-  int n = x.size();
-  int m = y.size();
-  long order = n + m;
-
-  std::vector<uint8_t> x_numerus = x.getNumerus();
-  std::vector<uint8_t> y_numerus = y.getNumerus();
-
-  if (order > gmp_threshold1 && order < gmp_threshold2) {
-    return internal::BigIntHelper::karatsuba(x, y);
-  }
-
-  if (order >= gmp_threshold2) {
-    std::string x_str = x.to_string();
-    std::string y_str = y.to_string();
-    return Schonhage_Strassen(x_str, y_str);
-  }
-
-  int shift = 0;
-  int carry = 0;
-  int base = 10;
-  int t = 0;
-  std::vector<BigInt> vecs;
-
-  for (int i = m - 1; i >= 0; i--) {
-    BigInt z;
-    carry = 0;
-    for (int j = n - 1; j >= 0; j--) {
-      t = x_numerus[j] * y_numerus[i] + carry;
-      carry = 0;
-      if (t >= 10) {
-        auto dv = std::div(t, base);
-        carry = (int)dv.quot;
-        if (j == 0) {
-          z.insert((int)dv.rem, 0);
-          z.insert(carry, 0);
-        } else {
-          z.insert((int)dv.rem, 0);
-        }
-      } else {
-        z.insert(t, 0);
-      }
-    }
-
-    BigInt z1 = z.shift_n(shift);
-    shift += 1;
-    std::vector<BigInt>::iterator ix = vecs.begin();
-    vecs.insert(ix, z1);
-  }
-
-  BigInt a;
-  for (int i = 0; i < vecs.size(); i++) {
-    a = internal::BigIntHelper::vadd(a, vecs[i]);
-  }
-
-  return a;
-}
-
-BigInt BigInt::operator*(const BigInt &num) {
-  BigInt x = *this;
-  BigInt y = num;
-  BigInt z;
-  if (this->sign == UNDEFINED || num.sign == UNDEFINED || this->sign == _NULL ||
-      num.sign == _NULL) {
+BigInt internal::BigIntHelper::vmult(const BigInt &x, const BigInt &y) {
+  if (is_invalid_sign(x.get_sign()) || is_invalid_sign(y.get_sign())) {
     return BigInt("NaN");
   }
 
-  if (x == 0 || y == 0) {
-    return BigInt("0");
+  BigInt ax = x.abs().trim_zeros();
+  BigInt ay = y.abs().trim_zeros();
+  if (is_zero_mag(ax) || is_zero_mag(ay)) {
+    return BigInt(0L);
   }
 
-  if (y.size() > x.size()) {
-    z = internal::BigIntHelper::vmult(y, x);
+  constexpr long gmp_threshold1 = 2000;
+  constexpr long gmp_threshold2 = 100000;
+  const long order = static_cast<long>(ax.size()) + static_cast<long>(ay.size());
+
+  if (order > gmp_threshold1 && order < gmp_threshold2) {
+    return internal::BigIntHelper::karatsuba(ax, ay);
+  }
+
+  if (order >= gmp_threshold2) {
+    return Schonhage_Strassen(ax.to_string(), ay.to_string());
+  }
+
+  return schoolbook_mult_abs(ax, ay);
+}
+
+BigInt BigInt::operator*(const BigInt &num) const {
+  if (is_invalid_sign(this->sign) || is_invalid_sign(num.sign)) {
+    return BigInt("NaN");
+  }
+
+  if (is_zero_mag(*this) || is_zero_mag(num)) {
+    return BigInt(0L);
+  }
+
+  BigInt z = (num.size() > this->size())
+                 ? internal::BigIntHelper::vmult(num, *this)
+                 : internal::BigIntHelper::vmult(*this, num);
+
+  if (is_zero_mag(z)) {
+    z.set_sign(POS);
   } else {
-
-    z = internal::BigIntHelper::vmult(x, y);
+    z.set_sign(this->sign == num.sign ? POS : NEG);
   }
-
-  SIGN xsign = x.get_sign();
-  SIGN ysign = y.get_sign();
-
-  if ((xsign == NEG and ysign == POS) or (xsign == NEG and ysign == POS)) {
-
-    z.set_sign(NEG);
-  }
-
-  if (xsign == NEG and ysign == NEG) {
-    z.set_sign(POS);
-  }
-
-  if (xsign == POS and ysign == POS) {
-    z.set_sign(POS);
-  }
-
   return z;
 }
 
-bool BigInt::operator!=(const BigInt &num) const {
-  if (*this == num)
-    return false;
+bool BigInt::operator!=(const BigInt &num) const { return !(*this == num); }
 
-  return true;
+BigInt &BigInt::operator++() {
+  *this = *this + BigInt(1L);
+  return *this;
 }
 
-void BigInt::operator++() {
-  BigInt z = *this;
-  BigInt one("1");
-  z = z + one;
-  *this = z;
+BigInt BigInt::operator++(int) {
+  BigInt prev = *this;
+  ++(*this);
+  return prev;
 }
 
-void BigInt::operator--() {
-  BigInt z = *this;
-  BigInt one("1");
-  z = z - one;
-  *this = z;
+BigInt &BigInt::operator--() {
+  *this = *this - BigInt(1L);
+  return *this;
 }
 
-std::vector<BigInt> internal::BigIntHelper::split_number(const BigInt x,
+BigInt BigInt::operator--(int) {
+  BigInt prev = *this;
+  --(*this);
+  return prev;
+}
+
+std::vector<BigInt> internal::BigIntHelper::split_number(const BigInt &x,
                                                          const int m) {
-
-  std::vector<uint8_t> numerus = x.getNumerus();
   std::vector<BigInt> result;
-
-  for (int i = numerus.size(); i >= 0; i -= m) {
-    BigInt temp = x.slice(i - m, i - 1);
-    result.insert(result.begin(), temp);
+  if (is_invalid_sign(x.get_sign()) || m <= 0 || x.size() == 0) {
+    return result;
   }
+
+  for (int i = x.size(); i > 0; i -= m) {
+    const int start = std::max(0, i - m);
+    result.push_back(x.slice(start, i - 1));
+  }
+  std::reverse(result.begin(), result.end());
   return result;
 }
 
 divmod10 internal::BigIntHelper::burnikel_ziegler(const BigInt &x,
                                                   const BigInt &y) {
-
-  divmod10 d;
-  long ylong = y.to_long();
-  const int m =
-      4; // change this to some optimized value determined the the inputs.
-  std::vector<BigInt> x_parts = split_number(x, m);
-
-  std::vector<BigInt> y_parts = split_number(y, m);
-  BigInt remainder = 0;
-  long quotient_part;
-  std::vector<BigInt> quotient;
-  std::vector<int> quotient_list;
-
-  for (auto &part : x_parts) {
-    remainder = remainder * std::pow(10, m) + part;
-    quotient_part = remainder.to_long() / ylong;
-    quotient_list = BigInt(quotient_part).to_list();
-    int nzeros = m - quotient_list.size();
-
-    if (nzeros > 0) {
-      for (int i = 0; i < nzeros; i++) {
-        quotient_list.insert(quotient_list.begin(), 0);
-      }
-    }
-    remainder = remainder - BigInt(quotient_part) * y;
-    quotient.push_back(quotient_list);
+  if (is_invalid_sign(x.get_sign()) || is_invalid_sign(y.get_sign())) {
+    return divmod10{BigInt("NaN"), BigInt("NaN")};
   }
 
-  d.quotient = BigInt(quotient).trim_zeros();
-  d.remainder = remainder.trim_zeros();
+  BigInt ay = y.abs().trim_zeros();
+  if (is_zero_mag(ay)) {
+    return divmod10{BigInt("NaN"), BigInt("NaN")};
+  }
 
-  return d;
+  BigInt ax = x.abs().trim_zeros();
+  if (is_zero_mag(ax)) {
+    return divmod10{BigInt(0L), BigInt(0L)};
+  }
+
+  if (compare_abs(ax, ay) < 0) {
+    BigInt rem = ax;
+    rem.set_sign(x.get_sign());
+    return divmod10{BigInt(0L), rem};
+  }
+
+  // Precompute 0*ay .. 9*ay for exact, overflow-free arbitrary-precision division
+  std::array<BigInt, 10> mults;
+  mults[0] = BigInt(0L);
+  for (int k = 1; k < 10; ++k) {
+    mults[k] = vadd(mults[k - 1], ay);
+  }
+
+  BigInt rem(0L);
+  std::vector<uint8_t> qdigits;
+  qdigits.reserve(static_cast<size_t>(ax.size()));
+
+  for (int i = 0; i < ax.size(); ++i) {
+    const uint8_t digit = static_cast<uint8_t>(ax[i]);
+    if (is_zero_mag(rem)) {
+      rem = BigInt(static_cast<long>(digit));
+    } else {
+      std::vector<uint8_t> rdigs = rem.getNumerus();
+      rdigs.push_back(digit);
+      rem = BigInt(rdigs, POS);
+    }
+
+    int lo = 0;
+    int hi = 9;
+    int q = 0;
+    while (lo <= hi) {
+      const int mid = (lo + hi) / 2;
+      if (compare_abs(mults[mid], rem) <= 0) {
+        q = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    if (q > 0) {
+      rem = vsub(rem, mults[q]);
+    }
+    if (!qdigits.empty() || q != 0) {
+      qdigits.push_back(static_cast<uint8_t>(q));
+    }
+  }
+
+  if (qdigits.empty()) {
+    qdigits.push_back(0);
+  }
+
+  BigInt quot(qdigits, (x.get_sign() == y.get_sign()) ? POS : NEG);
+  if (is_zero_mag(quot)) {
+    quot.set_sign(POS);
+  }
+  if (is_zero_mag(rem)) {
+    rem.set_sign(POS);
+  } else {
+    rem.set_sign(x.get_sign());
+  }
+
+  return divmod10{quot, rem};
 }
 
 BigInt BigInt::operator/(const long n) const {
-  BigInt x = *this;
-  divmod10 d = x.divmod(n);
-  return d.quotient;
+  return this->div(BigInt(n)).quotient;
 }
 
 divmod10 BigInt::div(const BigInt &num) const {
-  BigInt x = *this;
-  BigInt y = num;
-  divmod10 d = internal::BigIntHelper::burnikel_ziegler(x, y);
-
-  return d;
+  return internal::BigIntHelper::burnikel_ziegler(*this, num);
 }
 
 BigInt BigInt::operator-(const BigInt &num) const {
-  BigInt x = *this;
-  BigInt y = num;
-
-  BigInt z;
-
-  if (x == y) {
-    return BigInt("0");
+  if (this->sign == UNDEFINED || num.sign == UNDEFINED) {
+    return BigInt("NaN");
   }
-  int nx = x.size();
-  int ny = y.size();
-
-  int n = std::max(nx, ny);
-  int m = std::min(nx, ny);
-
-  if (nx < ny) {
-    x = x.shift_n(n - m, true);
-  } else if (nx > ny) {
-    y = y.shift_n(n - m, true);
+  if (this->sign == _NULL || num.sign == _NULL) {
+    return BigInt();
   }
 
-  if (x < y && x.sign == POS && y.sign == POS) {
-    // swap x and y
-
-    BigInt temp = x;
-    x = y;
-    y = temp;
-    z = internal::BigIntHelper::vsub(x, y);
-    z.sign = NEG;
-
-    return z;
+  BigInt neg_num = num;
+  if (!is_zero_mag(neg_num)) {
+    neg_num.set_sign(num.sign == POS ? NEG : POS);
+  } else {
+    neg_num.set_sign(POS);
   }
-
-  if (x < y && x.sign == NEG && y.sign == POS) {
-    // cannot happen
-  }
-
-  if (x < y && x.sign == POS && y.sign == NEG) {
-
-    // cannot happen
-  }
-
-  if (x < y && x.sign == NEG && y.sign == NEG) {
-    z = internal::BigIntHelper::vsub(x, y);
-    z.sign = NEG;
-
-    return z;
-  }
-
-  if (x > y && x.sign == POS && y.sign == POS) {
-    z = internal::BigIntHelper::vsub(x, y);
-    z.sign = POS;
-
-    return z;
-  }
-
-  if (x > y && x.sign == POS && y.sign == NEG) {
-
-    z = internal::BigIntHelper::vadd(x, y);
-    z.sign = POS;
-
-    return z;
-  }
-
-  if (x > y && x.sign == NEG && y.sign == POS) {
-
-    // cannot happen
-  }
-
-  if (x > y && x.sign == NEG && y.sign == NEG) {
-    // swap x and y
-    BigInt temp = x;
-    x = y;
-    y = temp;
-
-    z = internal::BigIntHelper::vsub(x, y);
-    z.sign = POS;
-
-    return z;
-  }
-
-  return z;
+  return *this + neg_num;
 }
 
 BigInt BigInt::shift_n(int m, bool add_to_front) const {
+  if (is_invalid_sign(sign) || m <= 0) {
+    return *this;
+  }
   BigInt z = *this;
-  for (int i = 0; i < m; i++) {
-    uint8_t b = 0;
-    if (add_to_front) {
-
-      z.numerus.insert(z.numerus.begin(), b);
-    } else {
-      z.numerus.push_back(b);
-    }
+  if (add_to_front) {
+    z.numerus.insert(z.numerus.begin(), static_cast<size_t>(m), 0);
+  } else {
+    z.numerus.insert(z.numerus.end(), static_cast<size_t>(m), 0);
   }
   return z;
 }
 
 BigInt BigInt::operator+(const BigInt &num) const {
-  BigInt z;
-
-  BigInt x = *this;
-  BigInt y = num;
-  int nx = x.size();
-  int ny = y.size();
-  int n = std::max(nx, ny);
-  int m = std::min(nx, ny);
-  if (nx < ny) {
-    BigInt zx = x.shift_n(n - m, true);
-    x = zx;
-  } else if (nx > ny) {
-    BigInt zy = y.shift_n(n - m, true);
-    y = zy;
+  if (this->sign == UNDEFINED || num.sign == UNDEFINED) {
+    return BigInt("NaN");
+  }
+  if (this->sign == _NULL || num.sign == _NULL) {
+    return BigInt();
   }
 
-  SIGN xsign = x.get_sign();
-  SIGN ysign = y.get_sign();
-
-  if (xsign == NEG && ysign == POS) {
-    x.sign = POS;
-    return y - x;
+  const bool x_zero = is_zero_mag(*this);
+  const bool y_zero = is_zero_mag(num);
+  if (x_zero && y_zero) {
+    return BigInt(0L);
   }
-  if (xsign == POS && ysign == NEG) {
-    y.sign = POS;
-    return x - y;
+  if (x_zero) {
+    return num.trim_zeros();
   }
-  if (xsign == NEG && ysign == NEG) {
-    z.sign = NEG;
-  }
-  if (xsign == POS && ysign == POS) {
-    z.sign = POS;
+  if (y_zero) {
+    return this->trim_zeros();
   }
 
-  int c = 0;
-  int tot = 0;
-
-  for (int i = n - 1; i >= 0; i--) {
-    int xi = x[i];
-    int yi = y[i];
-    tot = xi + yi + c;
-    if (tot >= 10) {
-      c = 1;
-      z.insert(tot % 10, 0);
-      if (n == 1 || i == 0) {
-        z.insert(1, 0);
-      }
-    } else {
-      c = 0;
-      z.insert(tot, 0);
-    }
+  if (this->sign == num.sign) {
+    BigInt z = internal::BigIntHelper::vadd(*this, num);
+    z.set_sign(this->sign);
+    return z;
   }
+
+  const int cmp = compare_abs(*this, num);
+  if (cmp == 0) {
+    return BigInt(0L);
+  }
+  if (cmp > 0) {
+    BigInt z = internal::BigIntHelper::vsub(*this, num);
+    z.set_sign(this->sign);
+    return z;
+  }
+  BigInt z = internal::BigIntHelper::vsub(num, *this);
+  z.set_sign(num.sign);
   return z;
 }
 
-BigInt &BigInt::operator=(const BigInt &other) {
-  if (this != &other) { // Protect against self-assignment
-    numerus = other.numerus;
-    sign = other.sign;
-  }
-  return *this;
-}
-
 bool BigInt::operator==(const BigInt &y) const {
-
-  BigInt x = *this;
-  BigInt temp = y;
-  SIGN xsign = get_sign();
-  SIGN ysign = temp.get_sign();
-  if (xsign != ysign) {
-    return false;
+  if (is_invalid_sign(this->sign) || is_invalid_sign(y.sign)) {
+    return this->sign == y.sign;
   }
-  // BigInt x1 = x.trim_zeros();
-  // BigInt temp1 = temp.trim_zeros();
-  int m = x.size();
-  int n = temp.size();
-
-  if (m != n) {
-
-    return false;
-  }
-
-  for (int i = 0; i < n; i++) {
-    if (x[i] != temp[i]) {
-      return false;
-    }
-  }
-
-  return true;
+  return compare_valid(*this, y) == 0;
 }
 
 bool BigInt::operator<(const BigInt &y) const {
-
-  if (*this == y) {
+  if (is_invalid_sign(this->sign) || is_invalid_sign(y.sign)) {
     return false;
   }
-
-  SIGN xsign = get_sign();
-  SIGN ysign = y.get_sign();
-  if (xsign == _NULL || ysign == _NULL) {
-    return false;
-  }
-
-  if (xsign != ysign) {
-    if (xsign == POS) {
-      return false;
-    } else {
-      return true;
-    }
-  }
-
-  int n = size();
-  int m = y.size();
-
-  if (n != m) {
-    return (n > m) == (xsign == NEG);
-  }
-
-  for (int i = 0; i < n; ++i) {
-    if (numerus[i] != y.numerus[i]) {
-      return (numerus[i] > y.numerus[i]) == (xsign == NEG);
-    }
-  }
-
-  return false;
+  return compare_valid(*this, y) < 0;
 }
 
 bool BigInt::operator<=(const BigInt &y) const {
-  if (*this == y) {
-    return true;
-  }
-
-  SIGN xsign = get_sign();
-  SIGN ysign = y.get_sign();
-  if (xsign == _NULL || ysign == _NULL) {
+  if (is_invalid_sign(this->sign) || is_invalid_sign(y.sign)) {
     return false;
   }
-
-  if (xsign != ysign) {
-    if (xsign == POS) {
-      return false;
-    } else {
-      return true;
-    }
-  }
-
-  int n = size();
-  int m = y.size();
-
-  if (n != m) {
-    return (n > m) == (xsign == NEG);
-  }
-
-  for (int i = 0; i < n; ++i) {
-    if (numerus[i] != y.numerus[i]) {
-      return (numerus[i] > y.numerus[i]) == (xsign == NEG);
-    }
-  }
-
-  return false;
+  return compare_valid(*this, y) <= 0;
 }
 
 bool BigInt::operator>(const BigInt &y) const {
-  if (*this == y) {
+  if (is_invalid_sign(this->sign) || is_invalid_sign(y.sign)) {
     return false;
   }
-
-  SIGN xsign = get_sign();
-  SIGN ysign = y.get_sign();
-  if (xsign == _NULL || ysign == _NULL) {
-    return false;
-  }
-
-  if (xsign != ysign) {
-    if (xsign == POS) {
-      return true;
-    } else {
-      return false;
-    }
-  }
-
-  int n = size();
-  int m = y.size();
-
-  if (n != m) {
-    return (n > m) == (xsign == POS);
-  }
-
-  for (int i = 0; i < n; ++i) {
-    if (numerus[i] != y.numerus[i]) {
-      return (numerus[i] > y.numerus[i]) == (xsign == POS);
-    }
-  }
-
-  return false;
+  return compare_valid(*this, y) > 0;
 }
 
 bool BigInt::operator>=(const BigInt &y) const {
-  if (*this == y) {
-
-    return true;
-  }
-  SIGN xsign = get_sign();
-  SIGN ysign = y.get_sign();
-
-  if (xsign == _NULL || ysign == _NULL) {
-
+  if (is_invalid_sign(this->sign) || is_invalid_sign(y.sign)) {
     return false;
   }
-
-  if (xsign != ysign) {
-    if (xsign == POS) {
-
-      return true;
-    } else {
-
-      return false;
-    }
-  }
-
-  int n = size();
-  int m = y.size();
-
-  if (n != m) {
-
-    return (n > m) == (xsign == POS);
-  }
-
-  for (int i = 0; i < n; ++i) {
-    if (numerus[i] != y.numerus[i]) {
-
-      return (numerus[i] > y.numerus[i]) == (xsign == POS);
-    }
-  }
-
-  return false;
+  return compare_valid(*this, y) >= 0;
 }
