@@ -831,6 +831,162 @@ TEST_F(BigIntTest, RegressionIncrementDecrementChaining) {
   EXPECT_EQ(--z, BigInt(-1));
 }
 
+// ============================================================================
+// Step 2: Base-2^64 limb storage, Knuth D, Karatsuba, and D&C decimal tests
+// ============================================================================
+
+TEST_F(BigIntTest, Base64LimbBoundariesAndBitLength) {
+  BigInt zero(0);
+  EXPECT_EQ(zero.limb_count(), 0u);
+  EXPECT_EQ(zero.bit_length(), 0u);
+
+  BigInt one(1);
+  EXPECT_EQ(one.limb_count(), 1u);
+  EXPECT_EQ(one.bit_length(), 1u);
+
+  // 2^64 - 1 and 2^64
+  BigInt max64("18446744073709551615");
+  BigInt pow64("18446744073709551616");
+  EXPECT_EQ(max64.limb_count(), 1u);
+  EXPECT_EQ(max64.bit_length(), 64u);
+  EXPECT_EQ(pow64.limb_count(), 2u);
+  EXPECT_EQ(pow64.bit_length(), 65u);
+
+  // Carry & borrow across 64-bit limb boundary via ++ / --
+  BigInt x = max64;
+  EXPECT_EQ(++x, pow64);
+  EXPECT_EQ(x.limb_count(), 2u);
+  EXPECT_EQ(--x, max64);
+  EXPECT_EQ(x.limb_count(), 1u);
+
+  // Negative limb boundary carry & borrow
+  BigInt neg_pow64("-18446744073709551616");
+  BigInt neg_max64("-18446744073709551615");
+  BigInt nx = neg_pow64;
+  EXPECT_EQ(++nx, neg_max64);
+  EXPECT_EQ(nx.limb_count(), 1u);
+  EXPECT_EQ(--nx, neg_pow64);
+  EXPECT_EQ(nx.limb_count(), 2u);
+
+  // 2^128 - 1 + 1 == 2^128
+  BigInt max128("340282366920938463463374607431768211455");
+  BigInt pow128("340282366920938463463374607431768211456");
+  EXPECT_EQ(max128.limb_count(), 2u);
+  EXPECT_EQ(max128.bit_length(), 128u);
+  EXPECT_EQ(max128 + BigInt(1), pow128);
+  EXPECT_EQ(pow128.limb_count(), 3u);
+  EXPECT_EQ(pow128.bit_length(), 129u);
+  EXPECT_EQ(pow128 - BigInt(1), max128);
+}
+
+TEST_F(BigIntTest, CompoundAssignmentAndSelfAliasing) {
+  BigInt a("123456789012345678901234567890");
+  BigInt b("98765432109876543210");
+
+  BigInt x = a;
+  x += b;
+  EXPECT_EQ(x, a + b);
+  x -= b;
+  EXPECT_EQ(x, a);
+
+  x *= b;
+  EXPECT_EQ(x, a * b);
+  x /= b;
+  EXPECT_EQ(x, a);
+
+  BigInt y = a;
+  y %= b;
+  EXPECT_EQ(y, a % b);
+
+  // Self-aliasing checks
+  BigInt s("9876543210123456789012345");
+  BigInt s2 = s;
+  s2 += s2;
+  EXPECT_EQ(s2, s * BigInt(2));
+
+  BigInt s3 = s;
+  s3 *= s3;
+  EXPECT_EQ(s3, s * s);
+
+  BigInt s4 = s;
+  s4 /= s4;
+  EXPECT_EQ(s4, BigInt(1));
+
+  BigInt s5 = s;
+  s5 %= s5;
+  EXPECT_EQ(s5, BigInt(0));
+
+  BigInt s6 = s;
+  s6 -= s6;
+  EXPECT_EQ(s6, BigInt(0));
+}
+
+TEST_F(BigIntTest, KnuthAlgorithmDAddBackAndEdgeCases) {
+  // Exact Knuth D6 add-back trigger: v = 2^63 * B^2 + (B - 1), q_true = B - 2,
+  // trial qhat = B - 1 overshoots by 1 and requires adding v back.
+  BigInt u("57896044618658097708646941636650613545057379988137387275104095401008896671744");
+  BigInt v("3138550867693340381917894711603833208069624466305726808063");
+  divmod10 dm = u.div(v);
+  EXPECT_EQ(dm.quotient, BigInt("18446744073709551614"));
+  EXPECT_EQ(dm.remainder, BigInt("3138550867693340381917894711603833208069624466305726808062"));
+  EXPECT_EQ(dm.quotient * v + dm.remainder, u);
+
+  // Non-zero normalization shift (shift = 63: MSB of top limb is bit 0)
+  BigInt v_shift63 = BigInt("340282366920938463463374607431768211456") + BigInt(123456789L);
+  BigInt u_shift63 = v_shift63 * BigInt("99999999999999999999999999999") + BigInt(42L);
+  divmod10 dm2 = u_shift63.div(v_shift63);
+  EXPECT_EQ(dm2.quotient, BigInt("99999999999999999999999999999"));
+  EXPECT_EQ(dm2.remainder, BigInt(42L));
+
+  // Large 1500-digit / 700-digit division identity
+  std::string sa(1500, '7');
+  std::string sb(700, '3');
+  sa[0] = '9';
+  sb[0] = '4';
+  BigInt big_u(sa);
+  BigInt big_v(sb);
+  divmod10 dm3 = big_u.div(big_v);
+  EXPECT_EQ(dm3.quotient * big_v + dm3.remainder, big_u);
+  EXPECT_GE(dm3.remainder, BigInt(0));
+  EXPECT_LT(dm3.remainder, big_v);
+}
+
+TEST_F(BigIntTest, LargeKaratsubaUnbalancedAndDecimalRoundTrip) {
+  // Exceeds the 32-limb (~615 decimal digits) Karatsuba threshold & D&C decimal threshold
+  std::string s1 = "1" + std::string(1000, '0') + "9" + std::string(500, '0') + "7";
+  BigInt b1(s1);
+  EXPECT_EQ(b1.to_string(), s1);
+
+  std::string s2;
+  s2.reserve(1000);
+  for (int i = 0; i < 1000; ++i) {
+    s2.push_back(static_cast<char>('1' + (i % 9)));
+  }
+  BigInt b2(s2);
+  EXPECT_EQ(b2.to_string(), s2);
+
+  // Balanced Karatsuba (> 50 limbs x 50 limbs) verified by division round-trip
+  BigInt prod_bal = b1 * b2;
+  EXPECT_EQ(prod_bal / b2, b1);
+  EXPECT_EQ(prod_bal % b2, BigInt(0));
+  EXPECT_EQ(prod_bal / b1, b2);
+  EXPECT_EQ(prod_bal % b1, BigInt(0));
+
+  // Unbalanced Karatsuba (2000 digits x 700 digits)
+  std::string s_long(2000, '8');
+  std::string s_short(700, '6');
+  BigInt blong(s_long);
+  BigInt bshort(s_short);
+  BigInt prod_unbal = blong * bshort;
+  EXPECT_EQ(prod_unbal / bshort, blong);
+  EXPECT_EQ(prod_unbal % bshort, BigInt(0));
+
+  // Large Newton sqrt (> 400 digits)
+  BigInt r = BigInt::sqrt_bigint(prod_bal);
+  EXPECT_LE(r * r, prod_bal);
+  EXPECT_GT((r + BigInt(1)) * (r + BigInt(1)), prod_bal);
+}
+
 int main(int argc, char **argv) {
 
   ::testing::InitGoogleTest(&argc, argv);

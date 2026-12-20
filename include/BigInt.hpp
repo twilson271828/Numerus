@@ -19,12 +19,23 @@ enum SIGN { POS, NEG, UNDEFINED, _NULL };
 struct split;
 struct divmod10;
 
+namespace internal {
+struct BigIntHelper;
+}
+
 class BigInt {
 
 private:
-  std::vector<uint8_t> numerus;
+  // Little-endian base-2^64 magnitude: limbs[0] is least significant word.
+  // Canonical invariants (enforced by normalize()):
+  //   - UNDEFINED / _NULL always have empty limbs.
+  //   - No trailing zero limbs (limbs.back() != 0 whenever non-empty).
+  //   - Zero is represented as empty limbs with sign == POS.
+  std::vector<uint64_t> limbs;
 
   SIGN sign;
+
+  void normalize();
 
 public:
   BigInt();
@@ -49,6 +60,9 @@ public:
   BigInt slice(int i, int j) const;
   int operator[](const int i) const;
   int size() const;
+  size_t limb_count() const;
+  size_t bit_length() const;
+  const std::vector<uint64_t> &getLimbs() const;
   void print() const;
   std::string to_string() const;
   BigInt abs() const;
@@ -62,6 +76,12 @@ public:
 
   /// @brief
   void insert(const uint8_t &val, const int &ix);
+
+  BigInt &operator+=(const BigInt &num);
+  BigInt &operator-=(const BigInt &num);
+  BigInt &operator*=(const BigInt &num);
+  BigInt &operator/=(const BigInt &num);
+  BigInt &operator%=(const BigInt &num);
 
   BigInt operator*(const BigInt &num) const;
   BigInt operator/(const long n) const;
@@ -96,6 +116,7 @@ public:
   split split_it(int m) const;
 
   friend std::ostream &operator<<(std::ostream &out, const BigInt &num);
+  friend struct internal::BigIntHelper;
 };
 
 BigInt operator/(const BigInt &a, const BigInt &b);
