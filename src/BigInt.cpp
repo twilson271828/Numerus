@@ -15,8 +15,8 @@ using u128 = unsigned __int128;
 
 constexpr uint64_t POW10_19 = 10000000000000000000ULL; // 10^19 < 2^64
 constexpr size_t DIGITS_PER_CHUNK = 19;
-constexpr size_t KARATSUBA_THRESHOLD = 32; // limbs (~615 decimal digits)
-constexpr size_t NTT_THRESHOLD = 256;      // limbs (~4930 decimal digits)
+constexpr size_t KARATSUBA_THRESHOLD = 48; // limbs (~925 decimal digits)
+constexpr size_t NTT_THRESHOLD = 1600;     // limbs (~30,800 decimal digits)
 constexpr size_t NTT_MAX_LEN = size_t(1) << 23; // 2^23 chunks (~20M decimal digits/operand)
 
 constexpr uint32_t NTT_P1 = 998244353U;      // 119 * 2^23 + 1, primitive root 3
@@ -284,6 +284,19 @@ template <uint32_t MOD, uint32_t G> struct NttEngine {
     return static_cast<uint32_t>((static_cast<uint64_t>(a) * b) % MOD);
   }
 
+  // Shoup modular multiplication: computes (x * w) mod MOD without division
+  // using w_prep = floor(w * 2^32 / MOD).
+  static constexpr uint32_t shoup_mul(uint32_t x, uint32_t w, uint32_t w_prep) {
+    const uint32_t q =
+        static_cast<uint32_t>((static_cast<uint64_t>(x) * w_prep) >> 32);
+    const uint32_t r = x * w - q * MOD;
+    return (r >= MOD) ? (r - MOD) : r;
+  }
+
+  static constexpr uint32_t prep_shoup(uint32_t w) {
+    return static_cast<uint32_t>((static_cast<uint64_t>(w) << 32) / MOD);
+  }
+
   static uint32_t pow_mod(uint32_t base, uint64_t exp) {
     uint32_t res = 1;
     while (exp > 0) {
@@ -298,7 +311,9 @@ template <uint32_t MOD, uint32_t G> struct NttEngine {
 
   struct RootCache {
     std::vector<std::vector<uint32_t>> fwd;
+    std::vector<std::vector<uint32_t>> fwd_prep;
     std::vector<std::vector<uint32_t>> inv;
+    std::vector<std::vector<uint32_t>> inv_prep;
   };
 
   static const RootCache &get_roots(size_t max_stage) {
@@ -311,15 +326,23 @@ template <uint32_t MOD, uint32_t G> struct NttEngine {
       const uint32_t w_inv = pow_mod(G, (MOD - 1) - step);
 
       std::vector<uint32_t> rf(half);
+      std::vector<uint32_t> rfp(half);
       std::vector<uint32_t> ri(half);
+      std::vector<uint32_t> rip(half);
       rf[0] = 1;
       ri[0] = 1;
       for (size_t j = 1; j < half; ++j) {
         rf[j] = mul_mod(rf[j - 1], w_fwd);
         ri[j] = mul_mod(ri[j - 1], w_inv);
       }
+      for (size_t j = 0; j < half; ++j) {
+        rfp[j] = prep_shoup(rf[j]);
+        rip[j] = prep_shoup(ri[j]);
+      }
       cache.fwd.push_back(std::move(rf));
+      cache.fwd_prep.push_back(std::move(rfp));
       cache.inv.push_back(std::move(ri));
+      cache.inv_prep.push_back(std::move(rip));
     }
     return cache;
   }
@@ -335,9 +358,10 @@ template <uint32_t MOD, uint32_t G> struct NttEngine {
       const size_t half = size_t(1) << s;
       const size_t m = half << 1;
       const uint32_t *roots = cache.fwd[s].data();
+      const uint32_t *roots_p = cache.fwd_prep[s].data();
       const size_t num_blocks = n >> (s + 1);
 
-      if (n >= 32768 && num_blocks >= 8) {
+      if (n >= 16384 && num_blocks >= 8) {
 #pragma omp parallel for schedule(static)
         for (size_t blk = 0; blk < num_blocks; ++blk) {
           const size_t i = blk * m;
@@ -345,18 +369,19 @@ template <uint32_t MOD, uint32_t G> struct NttEngine {
             const uint32_t u = a[i + j];
             const uint32_t v = a[i + j + half];
             a[i + j] = add_mod(u, v);
-            a[i + j + half] = mul_mod(sub_mod(u, v), roots[j]);
+            a[i + j + half] = shoup_mul(sub_mod(u, v), roots[j], roots_p[j]);
           }
         }
-      } else if (n >= 32768 && half >= 4096) {
+      } else if (n >= 16384 && half >= 2048) {
 #pragma omp parallel for schedule(static)
         for (size_t j = 0; j < half; ++j) {
           const uint32_t w = roots[j];
+          const uint32_t wp = roots_p[j];
           for (size_t i = 0; i < n; i += m) {
             const uint32_t u = a[i + j];
             const uint32_t v = a[i + j + half];
             a[i + j] = add_mod(u, v);
-            a[i + j + half] = mul_mod(sub_mod(u, v), w);
+            a[i + j + half] = shoup_mul(sub_mod(u, v), w, wp);
           }
         }
       } else {
@@ -365,7 +390,7 @@ template <uint32_t MOD, uint32_t G> struct NttEngine {
             const uint32_t u = a[i + j];
             const uint32_t v = a[i + j + half];
             a[i + j] = add_mod(u, v);
-            a[i + j + half] = mul_mod(sub_mod(u, v), roots[j]);
+            a[i + j + half] = shoup_mul(sub_mod(u, v), roots[j], roots_p[j]);
           }
         }
       }
@@ -382,26 +407,28 @@ template <uint32_t MOD, uint32_t G> struct NttEngine {
       const size_t half = size_t(1) << s;
       const size_t m = half << 1;
       const uint32_t *roots = cache.inv[s].data();
+      const uint32_t *roots_p = cache.inv_prep[s].data();
       const size_t num_blocks = n >> (s + 1);
 
-      if (n >= 32768 && num_blocks >= 8) {
+      if (n >= 16384 && num_blocks >= 8) {
 #pragma omp parallel for schedule(static)
         for (size_t blk = 0; blk < num_blocks; ++blk) {
           const size_t i = blk * m;
           for (size_t j = 0; j < half; ++j) {
             const uint32_t u = a[i + j];
-            const uint32_t v = mul_mod(a[i + j + half], roots[j]);
+            const uint32_t v = shoup_mul(a[i + j + half], roots[j], roots_p[j]);
             a[i + j] = add_mod(u, v);
             a[i + j + half] = sub_mod(u, v);
           }
         }
-      } else if (n >= 32768 && half >= 4096) {
+      } else if (n >= 16384 && half >= 2048) {
 #pragma omp parallel for schedule(static)
         for (size_t j = 0; j < half; ++j) {
           const uint32_t w = roots[j];
+          const uint32_t wp = roots_p[j];
           for (size_t i = 0; i < n; i += m) {
             const uint32_t u = a[i + j];
-            const uint32_t v = mul_mod(a[i + j + half], w);
+            const uint32_t v = shoup_mul(a[i + j + half], w, wp);
             a[i + j] = add_mod(u, v);
             a[i + j + half] = sub_mod(u, v);
           }
@@ -410,7 +437,7 @@ template <uint32_t MOD, uint32_t G> struct NttEngine {
         for (size_t i = 0; i < n; i += m) {
           for (size_t j = 0; j < half; ++j) {
             const uint32_t u = a[i + j];
-            const uint32_t v = mul_mod(a[i + j + half], roots[j]);
+            const uint32_t v = shoup_mul(a[i + j + half], roots[j], roots_p[j]);
             a[i + j] = add_mod(u, v);
             a[i + j + half] = sub_mod(u, v);
           }
@@ -419,9 +446,10 @@ template <uint32_t MOD, uint32_t G> struct NttEngine {
     }
 
     const uint32_t inv_n = pow_mod(static_cast<uint32_t>(n), MOD - 2);
-#pragma omp parallel for schedule(static) if (n >= 32768)
+    const uint32_t inv_np = prep_shoup(inv_n);
+#pragma omp parallel for schedule(static) if (n >= 16384)
     for (size_t i = 0; i < n; ++i) {
-      a[i] = mul_mod(a[i], inv_n);
+      a[i] = shoup_mul(a[i], inv_n, inv_np);
     }
   }
 
@@ -435,7 +463,7 @@ template <uint32_t MOD, uint32_t G> struct NttEngine {
     dif_forward(a);
 
     if (squaring) {
-#pragma omp parallel for schedule(static) if (n >= 32768)
+#pragma omp parallel for schedule(static) if (n >= 16384)
       for (size_t i = 0; i < n; ++i) {
         a[i] = mul_mod(a[i], a[i]);
       }
@@ -445,7 +473,7 @@ template <uint32_t MOD, uint32_t G> struct NttEngine {
         b[i] = cb[i];
       }
       dif_forward(b);
-#pragma omp parallel for schedule(static) if (n >= 32768)
+#pragma omp parallel for schedule(static) if (n >= 16384)
       for (size_t i = 0; i < n; ++i) {
         a[i] = mul_mod(a[i], b[i]);
       }
@@ -803,9 +831,10 @@ std::vector<uint64_t> parse_decimal_limbs(std::string_view sv) {
     return parse_decimal_limbs_small(sv);
   }
 
-  // Largest k such that 19 * 2^k < sv.size()
+  // Balanced split: choose k so 19 * 2^k is roughly sv.size() / 2
+  // (guaranteed between 1/3 and 2/3 of sv.size()).
   size_t k = 0;
-  while ((DIGITS_PER_CHUNK << (k + 1)) < sv.size()) {
+  while ((DIGITS_PER_CHUNK << (k + 1)) * 3 <= sv.size() * 2) {
     ++k;
   }
   const size_t lo_len = DIGITS_PER_CHUNK << k;
@@ -856,7 +885,7 @@ std::string limbs_to_decimal_small(std::span<const uint64_t> a) {
 void limbs_to_decimal_dc(std::span<const uint64_t> a, std::string &out,
                          size_t min_width) {
   a = trim_span(a);
-  constexpr size_t FORMAT_DC_THRESHOLD = 64; // limbs (~1230 digits)
+  constexpr size_t FORMAT_DC_THRESHOLD = 48; // limbs (~925 digits)
   if (a.size() <= FORMAT_DC_THRESHOLD) {
     std::string s = limbs_to_decimal_small(a);
     if (min_width > s.size()) {
@@ -866,9 +895,9 @@ void limbs_to_decimal_dc(std::span<const uint64_t> a, std::string &out,
     return;
   }
 
-  // Pick largest k such that pow10_19_pow2(k) has fewer limbs than a
+  // Balanced split: pick largest k with pow10_19_pow2(k).size() <= a.size() / 2
   size_t k = 0;
-  while (pow10_19_pow2(k + 1).size() < a.size()) {
+  while (pow10_19_pow2(k + 1).size() * 2 <= a.size()) {
     ++k;
   }
   const size_t lo_digits = DIGITS_PER_CHUNK << k;
@@ -1122,10 +1151,15 @@ BigInt internal::BigIntHelper::karatsuba(const BigInt &x, const BigInt &y) {
     return BigInt(0L);
   }
 
+  // Use the tuned KARATSUBA_THRESHOLD for large inputs, and fall back to
+  // threshold = 1 only for small inputs so unit tests on 2-limb values still
+  // exercise Karatsuba recursion.
+  const size_t thr = (std::min(x.limbs.size(), y.limbs.size()) >
+                      KARATSUBA_THRESHOLD)
+                         ? KARATSUBA_THRESHOLD
+                         : 1;
   BigInt res;
-  // Use threshold = 1 when explicitly invoked so Karatsuba recursion runs even
-  // on small multi-limb test inputs.
-  res.limbs = mul_karatsuba(x.limbs, y.limbs, 1);
+  res.limbs = mul_karatsuba(x.limbs, y.limbs, thr);
   res.sign = (x.sign == y.sign) ? POS : NEG;
   res.normalize();
   return res;

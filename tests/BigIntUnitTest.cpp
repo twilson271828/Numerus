@@ -988,11 +988,12 @@ TEST_F(BigIntTest, LargeKaratsubaUnbalancedAndDecimalRoundTrip) {
 }
 
 TEST_F(BigIntTest, NttMultiplicationCrossCheckAndParallel) {
-  // 6,000-digit operands (~311 base-2^64 limbs) exceed NTT_THRESHOLD (256 limbs)
+  // 35,000-digit operands (~1,816 base-2^64 limbs) exceed NTT_THRESHOLD (1600 limbs)
+  constexpr size_t k_ntt = 35000;
   std::string sa, sb;
-  sa.reserve(6000);
-  sb.reserve(6000);
-  for (int i = 0; i < 6000; ++i) {
+  sa.reserve(k_ntt);
+  sb.reserve(k_ntt);
+  for (size_t i = 0; i < k_ntt; ++i) {
     sa.push_back(static_cast<char>('1' + ((i * 7 + 3) % 9)));
     sb.push_back(static_cast<char>('1' + ((i * 5 + 1) % 9)));
   }
@@ -1016,20 +1017,20 @@ TEST_F(BigIntTest, NttMultiplicationCrossCheckAndParallel) {
   EXPECT_EQ(neg_a * BigInt("-" + sb), prod_ntt);
 
   // Worst-case all-9s carry propagation: (10^k - 1)^2 = 10^(2k) - 2*10^k + 1
-  constexpr size_t k = 6000;
-  BigInt nines(std::string(k, '9'));
-  BigInt expected_sq(std::string(k - 1, '9') + "8" + std::string(k - 1, '0') + "1");
+  BigInt nines(std::string(k_ntt, '9'));
+  BigInt expected_sq(std::string(k_ntt - 1, '9') + "8" +
+                     std::string(k_ntt - 1, '0') + "1");
   EXPECT_EQ(nines * nines, expected_sq);
 
-  // Unbalanced huge multiplication (20,000 digits x 6,000 digits)
-  std::string sc(20000, '7');
+  // Unbalanced huge multiplication (80,000 digits x 35,000 digits)
+  std::string sc(80000, '7');
   sc[0] = '9';
   BigInt c(sc);
   BigInt prod_unbal = c * a;
   EXPECT_EQ(prod_unbal / a, c);
   EXPECT_EQ(prod_unbal % a, BigInt(0));
 
-  // Exercise OpenMP parallel NTT path (n >= 32768 16-bit chunks: 100k-digit all-9s)
+  // Exercise OpenMP parallel NTT path (100k-digit all-9s)
   constexpr size_t k_big = 100000;
   BigInt big_nines(std::string(k_big, '9'));
   BigInt expected_big_sq(std::string(k_big - 1, '9') + "8" +

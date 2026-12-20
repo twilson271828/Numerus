@@ -16,6 +16,22 @@ endif()
 
 set_target_properties(BigIntUnitTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/testbin")
 
+add_executable(BigIntBenchmark BigIntBenchmark.cpp)
+
+target_link_libraries(BigIntBenchmark
+ PRIVATE
+  BigInt)
+
+target_compile_options(BigIntBenchmark PRIVATE -Wall -Wextra)
+
+set_target_properties(BigIntBenchmark PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/testbin")
+
+add_custom_target(benchmark
+    COMMAND $<TARGET_FILE:BigIntBenchmark>
+    DEPENDS BigIntBenchmark
+    COMMENT "Running BigInt speed benchmarks"
+)
+
 add_custom_command(TARGET BigIntUnitTest POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_CURRENT_SOURCE_DIR}/testdata
