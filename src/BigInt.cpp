@@ -1,9 +1,9 @@
 #include "../include/BigInt.hpp"
-#include "../include/maths.h"
 
 #include <algorithm>
 #include <bit>
 #include <limits>
+#include <omp.h>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -16,6 +16,13 @@ using u128 = unsigned __int128;
 constexpr uint64_t POW10_19 = 10000000000000000000ULL; // 10^19 < 2^64
 constexpr size_t DIGITS_PER_CHUNK = 19;
 constexpr size_t KARATSUBA_THRESHOLD = 32; // limbs (~615 decimal digits)
+constexpr size_t NTT_THRESHOLD = 256;      // limbs (~4930 decimal digits)
+constexpr size_t NTT_MAX_LEN = size_t(1) << 23; // 2^23 chunks (~20M decimal digits/operand)
+
+constexpr uint32_t NTT_P1 = 998244353U;      // 119 * 2^23 + 1, primitive root 3
+constexpr uint32_t NTT_P2 = 469762049U;      //   7 * 2^26 + 1, primitive root 3
+constexpr uint32_t NTT_G = 3U;
+constexpr uint32_t INV_P1_MOD_P2 = 208783132U; // P1^-1 mod P2
 
 bool is_invalid_sign(SIGN s) { return s == UNDEFINED || s == _NULL; }
 
@@ -263,9 +270,271 @@ void add_shifted_inplace(std::vector<uint64_t> &dst,
   }
 }
 
+template <uint32_t MOD, uint32_t G> struct NttEngine {
+  static constexpr uint32_t add_mod(uint32_t a, uint32_t b) {
+    const uint32_t s = a + b;
+    return (s >= MOD) ? (s - MOD) : s;
+  }
+
+  static constexpr uint32_t sub_mod(uint32_t a, uint32_t b) {
+    return (a >= b) ? (a - b) : (a + MOD - b);
+  }
+
+  static constexpr uint32_t mul_mod(uint32_t a, uint32_t b) {
+    return static_cast<uint32_t>((static_cast<uint64_t>(a) * b) % MOD);
+  }
+
+  static uint32_t pow_mod(uint32_t base, uint64_t exp) {
+    uint32_t res = 1;
+    while (exp > 0) {
+      if (exp & 1ULL) {
+        res = mul_mod(res, base);
+      }
+      base = mul_mod(base, base);
+      exp >>= 1ULL;
+    }
+    return res;
+  }
+
+  struct RootCache {
+    std::vector<std::vector<uint32_t>> fwd;
+    std::vector<std::vector<uint32_t>> inv;
+  };
+
+  static const RootCache &get_roots(size_t max_stage) {
+    thread_local RootCache cache;
+    while (cache.fwd.size() < max_stage) {
+      const size_t s = cache.fwd.size();
+      const size_t half = size_t(1) << s;
+      const uint64_t step = (MOD - 1) >> (s + 1);
+      const uint32_t w_fwd = pow_mod(G, step);
+      const uint32_t w_inv = pow_mod(G, (MOD - 1) - step);
+
+      std::vector<uint32_t> rf(half);
+      std::vector<uint32_t> ri(half);
+      rf[0] = 1;
+      ri[0] = 1;
+      for (size_t j = 1; j < half; ++j) {
+        rf[j] = mul_mod(rf[j - 1], w_fwd);
+        ri[j] = mul_mod(ri[j - 1], w_inv);
+      }
+      cache.fwd.push_back(std::move(rf));
+      cache.inv.push_back(std::move(ri));
+    }
+    return cache;
+  }
+
+  // Decimation-in-Frequency (DIF) forward NTT: no bit-reversal needed when
+  // paired with DIT inverse.
+  static void dif_forward(std::vector<uint32_t> &a) {
+    const size_t n = a.size();
+    const size_t log_n = static_cast<size_t>(std::countr_zero(n));
+    const auto &cache = get_roots(log_n);
+
+    for (size_t s = log_n; s-- > 0;) {
+      const size_t half = size_t(1) << s;
+      const size_t m = half << 1;
+      const uint32_t *roots = cache.fwd[s].data();
+      const size_t num_blocks = n >> (s + 1);
+
+      if (n >= 32768 && num_blocks >= 8) {
+#pragma omp parallel for schedule(static)
+        for (size_t blk = 0; blk < num_blocks; ++blk) {
+          const size_t i = blk * m;
+          for (size_t j = 0; j < half; ++j) {
+            const uint32_t u = a[i + j];
+            const uint32_t v = a[i + j + half];
+            a[i + j] = add_mod(u, v);
+            a[i + j + half] = mul_mod(sub_mod(u, v), roots[j]);
+          }
+        }
+      } else if (n >= 32768 && half >= 4096) {
+#pragma omp parallel for schedule(static)
+        for (size_t j = 0; j < half; ++j) {
+          const uint32_t w = roots[j];
+          for (size_t i = 0; i < n; i += m) {
+            const uint32_t u = a[i + j];
+            const uint32_t v = a[i + j + half];
+            a[i + j] = add_mod(u, v);
+            a[i + j + half] = mul_mod(sub_mod(u, v), w);
+          }
+        }
+      } else {
+        for (size_t i = 0; i < n; i += m) {
+          for (size_t j = 0; j < half; ++j) {
+            const uint32_t u = a[i + j];
+            const uint32_t v = a[i + j + half];
+            a[i + j] = add_mod(u, v);
+            a[i + j + half] = mul_mod(sub_mod(u, v), roots[j]);
+          }
+        }
+      }
+    }
+  }
+
+  // Decimation-in-Time (DIT) inverse NTT: exact inverse of dif_forward.
+  static void dit_inverse(std::vector<uint32_t> &a) {
+    const size_t n = a.size();
+    const size_t log_n = static_cast<size_t>(std::countr_zero(n));
+    const auto &cache = get_roots(log_n);
+
+    for (size_t s = 0; s < log_n; ++s) {
+      const size_t half = size_t(1) << s;
+      const size_t m = half << 1;
+      const uint32_t *roots = cache.inv[s].data();
+      const size_t num_blocks = n >> (s + 1);
+
+      if (n >= 32768 && num_blocks >= 8) {
+#pragma omp parallel for schedule(static)
+        for (size_t blk = 0; blk < num_blocks; ++blk) {
+          const size_t i = blk * m;
+          for (size_t j = 0; j < half; ++j) {
+            const uint32_t u = a[i + j];
+            const uint32_t v = mul_mod(a[i + j + half], roots[j]);
+            a[i + j] = add_mod(u, v);
+            a[i + j + half] = sub_mod(u, v);
+          }
+        }
+      } else if (n >= 32768 && half >= 4096) {
+#pragma omp parallel for schedule(static)
+        for (size_t j = 0; j < half; ++j) {
+          const uint32_t w = roots[j];
+          for (size_t i = 0; i < n; i += m) {
+            const uint32_t u = a[i + j];
+            const uint32_t v = mul_mod(a[i + j + half], w);
+            a[i + j] = add_mod(u, v);
+            a[i + j + half] = sub_mod(u, v);
+          }
+        }
+      } else {
+        for (size_t i = 0; i < n; i += m) {
+          for (size_t j = 0; j < half; ++j) {
+            const uint32_t u = a[i + j];
+            const uint32_t v = mul_mod(a[i + j + half], roots[j]);
+            a[i + j] = add_mod(u, v);
+            a[i + j + half] = sub_mod(u, v);
+          }
+        }
+      }
+    }
+
+    const uint32_t inv_n = pow_mod(static_cast<uint32_t>(n), MOD - 2);
+#pragma omp parallel for schedule(static) if (n >= 32768)
+    for (size_t i = 0; i < n; ++i) {
+      a[i] = mul_mod(a[i], inv_n);
+    }
+  }
+
+  static std::vector<uint32_t> convolve(std::span<const uint16_t> ca,
+                                        std::span<const uint16_t> cb, size_t n,
+                                        bool squaring) {
+    std::vector<uint32_t> a(n, 0);
+    for (size_t i = 0; i < ca.size(); ++i) {
+      a[i] = ca[i];
+    }
+    dif_forward(a);
+
+    if (squaring) {
+#pragma omp parallel for schedule(static) if (n >= 32768)
+      for (size_t i = 0; i < n; ++i) {
+        a[i] = mul_mod(a[i], a[i]);
+      }
+    } else {
+      std::vector<uint32_t> b(n, 0);
+      for (size_t i = 0; i < cb.size(); ++i) {
+        b[i] = cb[i];
+      }
+      dif_forward(b);
+#pragma omp parallel for schedule(static) if (n >= 32768)
+      for (size_t i = 0; i < n; ++i) {
+        a[i] = mul_mod(a[i], b[i]);
+      }
+    }
+
+    dit_inverse(a);
+    return a;
+  }
+};
+
+std::vector<uint16_t> limbs_to_u16_chunks(std::span<const uint64_t> a) {
+  std::vector<uint16_t> out;
+  out.reserve(a.size() * 4);
+  for (uint64_t limb : a) {
+    out.push_back(static_cast<uint16_t>(limb & 0xFFFFULL));
+    out.push_back(static_cast<uint16_t>((limb >> 16) & 0xFFFFULL));
+    out.push_back(static_cast<uint16_t>((limb >> 32) & 0xFFFFULL));
+    out.push_back(static_cast<uint16_t>((limb >> 48) & 0xFFFFULL));
+  }
+  while (!out.empty() && out.back() == 0) {
+    out.pop_back();
+  }
+  return out;
+}
+
+// Direct limb-level 2-prime NTT multiplication with Garner CRT.
+// Uses base-2^16 chunks; exact up to NTT length 2^23 (~20M decimal digits/operand).
+std::vector<uint64_t> mul_ntt(std::span<const uint64_t> a,
+                              std::span<const uint64_t> b) {
+  a = trim_span(a);
+  b = trim_span(b);
+  if (a.empty() || b.empty()) {
+    return {};
+  }
+
+  const bool squaring = (a.data() == b.data() && a.size() == b.size());
+  auto ca = limbs_to_u16_chunks(a);
+  std::vector<uint16_t> cb;
+  if (!squaring) {
+    cb = limbs_to_u16_chunks(b);
+  }
+  const std::span<const uint16_t> sb =
+      squaring ? std::span<const uint16_t>(ca) : std::span<const uint16_t>(cb);
+
+  const size_t out_chunks = ca.size() + sb.size();
+  size_t n = 1;
+  while (n < out_chunks) {
+    n <<= 1;
+  }
+
+  using Ntt1 = NttEngine<NTT_P1, NTT_G>;
+  using Ntt2 = NttEngine<NTT_P2, NTT_G>;
+
+  auto c1 = Ntt1::convolve(ca, sb, n, squaring);
+  auto c2 = Ntt2::convolve(ca, sb, n, squaring);
+
+  std::vector<uint64_t> res((out_chunks + 3) / 4 + 1, 0);
+  uint64_t carry = 0;
+  size_t idx = 0;
+  for (; idx < out_chunks; ++idx) {
+    const uint32_t r1 = c1[idx];
+    const uint32_t r2 = c2[idx];
+    const uint32_t r1_mod_p2 = r1 % NTT_P2;
+    const uint32_t diff = (r2 >= r1_mod_p2) ? (r2 - r1_mod_p2)
+                                            : (r2 + NTT_P2 - r1_mod_p2);
+    const uint64_t k = (static_cast<uint64_t>(diff) * INV_P1_MOD_P2) % NTT_P2;
+    const uint64_t val = static_cast<uint64_t>(r1) + k * NTT_P1 + carry;
+    res[idx >> 2] |= (val & 0xFFFFULL) << ((idx & 3U) << 4);
+    carry = val >> 16;
+  }
+  while (carry != 0) {
+    if ((idx >> 2) >= res.size()) {
+      res.push_back(0);
+    }
+    res[idx >> 2] |= (carry & 0xFFFFULL) << ((idx & 3U) << 4);
+    carry >>= 16;
+    ++idx;
+  }
+  trim_limbs(res);
+  return res;
+}
+
+std::vector<uint64_t> mul_limbs(std::span<const uint64_t> a,
+                                std::span<const uint64_t> b);
+
 std::vector<uint64_t> mul_karatsuba(std::span<const uint64_t> a,
                                     std::span<const uint64_t> b,
-                                    size_t threshold = KARATSUBA_THRESHOLD) {
+                                    size_t threshold = KARATSUBA_THRESHOLD,
+                                    bool allow_ntt = false) {
   a = trim_span(a);
   b = trim_span(b);
   if (a.empty() || b.empty()) {
@@ -281,14 +550,24 @@ std::vector<uint64_t> mul_karatsuba(std::span<const uint64_t> a,
     const size_t step = b.size();
     for (size_t off = 0; off < a.size(); off += step) {
       const size_t len = std::min(step, a.size() - off);
-      auto prod = mul_karatsuba(a.subspan(off, len), b, threshold);
+      auto prod = mul_karatsuba(a.subspan(off, len), b, threshold, allow_ntt);
       add_shifted_inplace(res, prod, off);
     }
     trim_limbs(res);
     return res;
   }
   if (b.size() > 2 * a.size()) {
-    return mul_karatsuba(b, a, threshold);
+    return mul_karatsuba(b, a, threshold, allow_ntt);
+  }
+
+  // Use direct limb-level 2-prime NTT when both operands exceed NTT_THRESHOLD
+  // and fit within the 2^23 transform length (~20M decimal digits/operand).
+  // Larger operands naturally split via Karatsuba until subproblems fit.
+  if (allow_ntt && a.size() >= NTT_THRESHOLD && b.size() >= NTT_THRESHOLD) {
+    const size_t total_chunks = 4 * (a.size() + b.size());
+    if (total_chunks <= NTT_MAX_LEN) {
+      return mul_ntt(a, b);
+    }
   }
 
   const size_t half = std::max(a.size(), b.size()) / 2;
@@ -300,12 +579,12 @@ std::vector<uint64_t> mul_karatsuba(std::span<const uint64_t> a,
   const auto b0 = b.subspan(0, b_split);
   const auto b1 = b.subspan(b_split);
 
-  auto z0 = mul_karatsuba(a0, b0, threshold);
-  auto z2 = mul_karatsuba(a1, b1, threshold);
+  auto z0 = mul_karatsuba(a0, b0, threshold, allow_ntt);
+  auto z2 = mul_karatsuba(a1, b1, threshold, allow_ntt);
 
   auto a01 = add_limbs(a0, a1);
   auto b01 = add_limbs(b0, b1);
-  auto z1 = mul_karatsuba(a01, b01, threshold);
+  auto z1 = mul_karatsuba(a01, b01, threshold, allow_ntt);
 
   sub_assign_limbs(z1, z2);
   sub_assign_limbs(z1, z0);
@@ -320,7 +599,7 @@ std::vector<uint64_t> mul_karatsuba(std::span<const uint64_t> a,
 
 std::vector<uint64_t> mul_limbs(std::span<const uint64_t> a,
                                 std::span<const uint64_t> b) {
-  return mul_karatsuba(a, b, KARATSUBA_THRESHOLD);
+  return mul_karatsuba(a, b, KARATSUBA_THRESHOLD, /*allow_ntt=*/true);
 }
 
 // Knuth's Algorithm D (TAOCP Vol. 2, 4.3.1) in base 2^64.
@@ -682,95 +961,24 @@ void BigInt::normalize() {
 
 BigInt internal::BigIntHelper::Schonhage_Strassen(const std::string &num1,
                                                   const std::string &num2) {
-  bool neg1 = false;
-  bool neg2 = false;
-  size_t start1 = 0;
-  size_t start2 = 0;
-  if (!parse_unsigned_digits(num1, neg1, start1) ||
-      !parse_unsigned_digits(num2, neg2, start2)) {
+  BigInt a(num1);
+  BigInt b(num2);
+  if (is_invalid_sign(a.sign) || is_invalid_sign(b.sign)) {
     return BigInt("NaN");
   }
-
-  const size_t len1 = num1.size() - start1;
-  const size_t len2 = num2.size() - start2;
-
-  if ((len1 == 1 && num1[start1] == '0') ||
-      (len2 == 1 && num2[start2] == '0')) {
+  if (a.limbs.empty() || b.limbs.empty()) {
     return BigInt(0L);
   }
 
-  // 1. Determine size (Power of 2)
-  size_t n = 1;
-  while (n < len1 + len2) {
-    n <<= 1;
-  }
-
-  // MOD = 998244353 = 119 * 2^23 + 1 supports transforms up to 2^23 elements
-  if (n > (1ULL << 23)) {
-    throw std::overflow_error(
-        "Schonhage_Strassen NTT length exceeds MOD = 998244353 limit (2^23)");
-  }
-
-  // 2. Precompute Roots
-  std::vector<uint64_t> roots = precompute_roots(static_cast<int>(n));
-
-  // 3. Convert Strings to Polynomials (Integer Vectors)
-  std::vector<uint64_t> a(n, 0), b(n, 0);
-
-#pragma omp parallel for if (len1 >= 16384)
-  for (size_t i = 0; i < len1; i++) {
-    a[i] = static_cast<uint64_t>(num1[num1.size() - 1 - i] - '0');
-  }
-
-#pragma omp parallel for if (len2 >= 16384)
-  for (size_t i = 0; i < len2; i++) {
-    b[i] = static_cast<uint64_t>(num2[num2.size() - 1 - i] - '0');
-  }
-
-// 4. Perform Forward NTT
-#pragma omp parallel sections if (n >= 16384)
-  {
-#pragma omp section
-    ntt(a, false, roots);
-
-#pragma omp section
-    ntt(b, false, roots);
-  }
-
-// 5. Pointwise Multiplication (Convolution Theorem)
-#pragma omp parallel for schedule(static) if (n >= 16384)
-  for (size_t i = 0; i < n; i++) {
-    a[i] = mul(a[i], b[i]);
-  }
-
-  // 6. Perform Inverse NTT
-  ntt(a, true, roots);
-
-  // 7. Carry Propagation
-  std::string rev_str;
-  rev_str.reserve(len1 + len2 + 1);
-
-  uint64_t carry = 0;
-  for (size_t i = 0; i < n; i++) {
-    uint64_t val = a[i] + carry;
-    rev_str.push_back(static_cast<char>('0' + (val % 10)));
-    carry = val / 10;
-  }
-
-  while (carry) {
-    rev_str.push_back(static_cast<char>('0' + (carry % 10)));
-    carry /= 10;
-  }
-
-  while (rev_str.size() > 1 && rev_str.back() == '0') {
-    rev_str.pop_back();
-  }
-
-  std::reverse(rev_str.begin(), rev_str.end());
-
+  // Always exercise the direct limb-level 2-prime NTT (falling back to
+  // Karatsuba+NTT splitting only if operands exceed the 2^23 transform limit).
   BigInt res;
-  res.limbs = parse_decimal_limbs(rev_str);
-  res.sign = (neg1 != neg2) ? NEG : POS;
+  if (4 * (a.limbs.size() + b.limbs.size()) <= NTT_MAX_LEN) {
+    res.limbs = mul_ntt(a.limbs, b.limbs);
+  } else {
+    res.limbs = mul_limbs(a.limbs, b.limbs);
+  }
+  res.sign = (a.sign == b.sign) ? POS : NEG;
   res.normalize();
   return res;
 }

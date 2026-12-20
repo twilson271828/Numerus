@@ -7,11 +7,12 @@ target_link_libraries(BigIntUnitTest
   GTest::GTest
   BigInt)
 
-  
 add_test(NAME BigIntUnitTest COMMAND BigIntUnitTest)
-  
-target_compile_options(BigIntUnitTest PRIVATE --coverage)
-target_link_libraries(BigIntUnitTest PRIVATE --coverage)
+
+if(NUMERUS_ENABLE_COVERAGE)
+    target_compile_options(BigIntUnitTest PRIVATE --coverage)
+    target_link_libraries(BigIntUnitTest PRIVATE --coverage)
+endif()
 
 set_target_properties(BigIntUnitTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/testbin")
 
@@ -22,11 +23,13 @@ add_custom_command(TARGET BigIntUnitTest POST_BUILD
     COMMENT "Copying testdata to output directory"
 )
 
-add_custom_target(coverage
-    COMMAND ${CMAKE_COMMAND} -E env GCOV_PREFIX=${CMAKE_BINARY_DIR} GCOV_PREFIX_STRIP=3 gcovr -r ${CMAKE_SOURCE_DIR} --html --html-details -o coverage.html
-    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-    DEPENDS BigIntUnitTest
-)
+if(NUMERUS_ENABLE_COVERAGE)
+    add_custom_target(coverage
+        COMMAND ${CMAKE_COMMAND} -E env GCOV_PREFIX=${CMAKE_BINARY_DIR} GCOV_PREFIX_STRIP=3 gcovr -r ${CMAKE_SOURCE_DIR} --html --html-details -o coverage.html
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+        DEPENDS BigIntUnitTest
+    )
+endif()
 
   
 

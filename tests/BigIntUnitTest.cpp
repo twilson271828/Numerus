@@ -987,6 +987,56 @@ TEST_F(BigIntTest, LargeKaratsubaUnbalancedAndDecimalRoundTrip) {
   EXPECT_GT((r + BigInt(1)) * (r + BigInt(1)), prod_bal);
 }
 
+TEST_F(BigIntTest, NttMultiplicationCrossCheckAndParallel) {
+  // 6,000-digit operands (~311 base-2^64 limbs) exceed NTT_THRESHOLD (256 limbs)
+  std::string sa, sb;
+  sa.reserve(6000);
+  sb.reserve(6000);
+  for (int i = 0; i < 6000; ++i) {
+    sa.push_back(static_cast<char>('1' + ((i * 7 + 3) % 9)));
+    sb.push_back(static_cast<char>('1' + ((i * 5 + 1) % 9)));
+  }
+
+  BigInt a(sa);
+  BigInt b(sb);
+
+  // operator* uses 2-prime limb NTT; BigIntHelper::karatsuba uses pure Karatsuba
+  BigInt prod_ntt = a * b;
+  BigInt prod_karat = internal::BigIntHelper::karatsuba(a, b);
+  EXPECT_EQ(prod_ntt, prod_karat);
+
+  // Squaring fast-path (single forward NTT per prime)
+  BigInt sq_ntt = a * a;
+  BigInt sq_karat = internal::BigIntHelper::karatsuba(a, a);
+  EXPECT_EQ(sq_ntt, sq_karat);
+
+  // Signed NTT multiplication
+  BigInt neg_a("-" + sa);
+  EXPECT_EQ(neg_a * b, BigInt("-" + prod_ntt.to_string()));
+  EXPECT_EQ(neg_a * BigInt("-" + sb), prod_ntt);
+
+  // Worst-case all-9s carry propagation: (10^k - 1)^2 = 10^(2k) - 2*10^k + 1
+  constexpr size_t k = 6000;
+  BigInt nines(std::string(k, '9'));
+  BigInt expected_sq(std::string(k - 1, '9') + "8" + std::string(k - 1, '0') + "1");
+  EXPECT_EQ(nines * nines, expected_sq);
+
+  // Unbalanced huge multiplication (20,000 digits x 6,000 digits)
+  std::string sc(20000, '7');
+  sc[0] = '9';
+  BigInt c(sc);
+  BigInt prod_unbal = c * a;
+  EXPECT_EQ(prod_unbal / a, c);
+  EXPECT_EQ(prod_unbal % a, BigInt(0));
+
+  // Exercise OpenMP parallel NTT path (n >= 32768 16-bit chunks: 100k-digit all-9s)
+  constexpr size_t k_big = 100000;
+  BigInt big_nines(std::string(k_big, '9'));
+  BigInt expected_big_sq(std::string(k_big - 1, '9') + "8" +
+                         std::string(k_big - 1, '0') + "1");
+  EXPECT_EQ(big_nines * big_nines, expected_big_sq);
+}
+
 int main(int argc, char **argv) {
 
   ::testing::InitGoogleTest(&argc, argv);

@@ -148,7 +148,7 @@ std::string multiply_large_numbers(const std::string& num1, const std::string& n
 
     // 5. Pointwise Multiplication (Convolution Theorem)
     #pragma omp parallel for schedule(static)
-    for (int i = 0; i < n; i++) {
+    for (size_t i = 0; i < n; i++) {
         a[i] = mul(a[i], b[i]);
     }
 
@@ -161,7 +161,7 @@ std::string multiply_large_numbers(const std::string& num1, const std::string& n
     result.reserve(n);
     
     uint64_t carry = 0;
-    for (int i = 0; i < n; i++) {
+    for (size_t i = 0; i < n; i++) {
         uint64_t val = a[i] + carry;
         result.push_back(val % 10);
         carry = val / 10;
