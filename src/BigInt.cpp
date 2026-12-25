@@ -206,14 +206,91 @@ std::vector<uint64_t> div_u64(std::span<const uint64_t> a, uint64_t d,
   return q;
 }
 
-void shr1_inplace(std::vector<uint64_t> &a) {
-  uint64_t carry = 0;
-  for (size_t i = a.size(); i-- > 0;) {
-    uint64_t next_carry = a[i] & 1ULL;
-    a[i] = (a[i] >> 1) | (carry << 63);
-    carry = next_carry;
+uint64_t isqrt_u64(uint64_t v) {
+  if (v < 2) {
+    return v;
   }
-  trim_limbs(a);
+  uint64_t x = static_cast<uint64_t>(std::sqrt(static_cast<double>(v)));
+  while (static_cast<u128>(x) * x > v) {
+    --x;
+  }
+  while (static_cast<u128>(x + 1) * (x + 1) <= v) {
+    ++x;
+  }
+  return x;
+}
+
+std::vector<uint64_t> shr_limbs_bits(std::span<const uint64_t> a,
+                                     size_t bit_shift) {
+  a = trim_span(a);
+  if (a.empty()) {
+    return {};
+  }
+  const size_t word_shift = bit_shift / 64;
+  const int rem = static_cast<int>(bit_shift % 64);
+  if (word_shift >= a.size()) {
+    return {};
+  }
+  const size_t out_len = a.size() - word_shift;
+  std::vector<uint64_t> res(out_len, 0);
+  if (rem == 0) {
+    std::copy(a.begin() + static_cast<std::ptrdiff_t>(word_shift), a.end(),
+              res.begin());
+  } else {
+    const int lshift = 64 - rem;
+    for (size_t i = 0; i + 1 < out_len; ++i) {
+      res[i] = (a[word_shift + i] >> rem) | (a[word_shift + i + 1] << lshift);
+    }
+    res[out_len - 1] = a[a.size() - 1] >> rem;
+  }
+  trim_limbs(res);
+  return res;
+}
+
+std::vector<uint64_t> shl_limbs_bits(std::span<const uint64_t> a,
+                                     size_t bit_shift) {
+  a = trim_span(a);
+  if (a.empty()) {
+    return {};
+  }
+  if (bit_shift == 0) {
+    return std::vector<uint64_t>(a.begin(), a.end());
+  }
+  const size_t word_shift = bit_shift / 64;
+  const int rem = static_cast<int>(bit_shift % 64);
+  if (rem == 0) {
+    std::vector<uint64_t> res(word_shift + a.size(), 0);
+    std::copy(a.begin(), a.end(),
+              res.begin() + static_cast<std::ptrdiff_t>(word_shift));
+    return res;
+  }
+  const int rshift = 64 - rem;
+  std::vector<uint64_t> res(word_shift + a.size() + 1, 0);
+  uint64_t carry = 0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    res[word_shift + i] = (a[i] << rem) | carry;
+    carry = a[i] >> rshift;
+  }
+  res[word_shift + a.size()] = carry;
+  trim_limbs(res);
+  return res;
+}
+
+// Extracts (a >> bit_shift) assuming the shifted value fits in uint64_t.
+uint64_t shr_limbs_to_u64(std::span<const uint64_t> a, size_t bit_shift) {
+  const size_t word_shift = bit_shift / 64;
+  const int rem = static_cast<int>(bit_shift % 64);
+  if (word_shift >= a.size()) {
+    return 0;
+  }
+  if (rem == 0) {
+    return a[word_shift];
+  }
+  uint64_t lo = a[word_shift] >> rem;
+  if (word_shift + 1 < a.size()) {
+    lo |= a[word_shift + 1] << (64 - rem);
+  }
+  return lo;
 }
 
 std::vector<uint64_t> mul_schoolbook(std::span<const uint64_t> a,
@@ -1031,27 +1108,59 @@ BigInt BigInt::sqrt_bigint(const BigInt &n) {
   if (n.limbs.empty()) {
     return BigInt(0L);
   }
-  if (n.limbs.size() == 1 && n.limbs[0] == 1ULL) {
-    return BigInt(1L);
+  if (n.limbs.size() == 1) {
+    BigInt res;
+    res.sign = POS;
+    res.limbs.push_back(isqrt_u64(n.limbs[0]));
+    return res;
   }
 
-  // Fast bit-level Newton's method starting from 2^ceil(bits/2) >= floor(sqrt(n))
-  const size_t half_bits = (n.bit_length() + 1) / 2;
-  BigInt x;
-  x.sign = POS;
-  x.limbs.assign(half_bits / 64 + 1, 0);
-  x.limbs[half_bits / 64] = 1ULL << (half_bits % 64);
+  // Precision-doubling integer square root (Mark Dickinson / CPython isqrt):
+  // Let c = floor((bit_length(n) - 1) / 2), so floor(sqrt(n)) has c + 1 bits.
+  // Build a halving schedule down to d <= 31 (top <= 64 bits), solve the base
+  // case in uint64_t, then double precision each step:
+  //   a <- (a << (e - 1)) + floor((n >> (2*c - d - d_prev + 1)) / a)
+  // After the final step, a is guaranteed to be either floor(sqrt(n)) or
+  // floor(sqrt(n)) + 1, requiring at most one final decrement.
+  const size_t L = n.bit_length();
+  const size_t c = (L - 1) / 2;
 
-  while (true) {
-    auto [q, r] = divmod_limbs(n.limbs, x.limbs);
-    (void)r;
-    add_assign_limbs(q, x.limbs);
-    shr1_inplace(q);
-    if (compare_limbs(q, x.limbs) >= 0) {
-      return x;
-    }
-    x.limbs = std::move(q);
+  std::vector<size_t> sched;
+  sched.reserve(64);
+  size_t d = c;
+  while (d > 31) {
+    sched.push_back(d);
+    d >>= 1;
   }
+
+  std::vector<uint64_t> a = {isqrt_u64(shr_limbs_to_u64(n.limbs, 2 * (c - d)))};
+  size_t d_prev = d;
+
+  for (size_t idx = sched.size(); idx-- > 0;) {
+    const size_t d_cur = sched[idx];
+    const size_t e = d_cur - d_prev;
+    const size_t shift = 2 * c - d_cur - d_prev + 1;
+
+    auto num = shr_limbs_bits(n.limbs, shift);
+    auto [q, rem] = divmod_limbs(num, a);
+    (void)rem;
+
+    a = shl_limbs_bits(a, e - 1);
+    add_assign_limbs(a, q);
+    d_prev = d_cur;
+  }
+
+  // Final single-step adjustment: a in {floor(sqrt(n)), floor(sqrt(n)) + 1}
+  auto a_sq = mul_limbs(a, a);
+  if (compare_limbs(a_sq, n.limbs) > 0) {
+    sub_u64_inplace(a, 1ULL);
+  }
+
+  BigInt res;
+  res.sign = POS;
+  res.limbs = std::move(a);
+  res.normalize();
+  return res;
 }
 
 std::vector<uint8_t> BigInt::getNumerus() const {

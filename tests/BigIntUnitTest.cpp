@@ -1038,6 +1038,58 @@ TEST_F(BigIntTest, NttMultiplicationCrossCheckAndParallel) {
   EXPECT_EQ(big_nines * big_nines, expected_big_sq);
 }
 
+TEST_F(BigIntTest, PrecisionDoublingSqrtAdversarialAndLarge) {
+  auto verify_exact = [](const BigInt &r) {
+    const BigInt sq = r * r;
+    const BigInt one(1L);
+    if (sq > BigInt(0L)) {
+      EXPECT_EQ(BigInt::sqrt_bigint(sq - one), r - one);
+    }
+    EXPECT_EQ(BigInt::sqrt_bigint(sq), r);
+    EXPECT_EQ(BigInt::sqrt_bigint(sq + one), r);
+    const BigInt next_sq = (r + one) * (r + one);
+    EXPECT_EQ(BigInt::sqrt_bigint(next_sq - one), r);
+    EXPECT_EQ(BigInt::sqrt_bigint(next_sq), r + one);
+  };
+
+  // 64-bit boundary cases above double's 53-bit significand
+  verify_exact(BigInt(134217728L));              // 2^27 (sq = 2^54)
+  verify_exact(BigInt(4294967295L));             // 2^32 - 1 (sq = 2^64 - 2^33 + 1)
+  verify_exact(BigInt(4294967296L));             // 2^32 (sq = 2^64, crosses to 2 limbs)
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt("18446744073709551615")),
+            BigInt(4294967295L));                // UINT64_MAX
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt("18446744073709551616")),
+            BigInt(4294967296L));                // 2^64
+
+  // Powers of 2 across limb boundaries: 2^(2k) - 1, 2^(2k), 2^(2k) + 1
+  BigInt pow2(1L);
+  for (int k = 1; k <= 160; ++k) {
+    pow2 = pow2 + pow2; // 2^k
+    if (k <= 20 || (k % 16 == 0) || (k % 32 == 1) || (k % 32 == 31)) {
+      verify_exact(pow2);
+      verify_exact(pow2 - BigInt(1L));
+    }
+  }
+
+  // Adversarial multi-limb roots (all-9s and structured digits) up to 10,000d (20,000d squares)
+  for (size_t digits : {50UL, 200UL, 1000UL, 5000UL, 10000UL}) {
+    BigInt all_nines(std::string(digits, '9'));
+    verify_exact(all_nines);
+
+    std::string pat;
+    pat.reserve(digits);
+    for (size_t i = 0; i < digits; ++i) {
+      pat.push_back(static_cast<char>('1' + ((i * 7 + 2) % 9)));
+    }
+    verify_exact(BigInt(pat));
+  }
+
+  // Invalid inputs
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt()), BigInt("NaN"));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt("NaN")), BigInt("NaN"));
+  EXPECT_EQ(BigInt::sqrt_bigint(BigInt("-18446744073709551616")), BigInt("NaN"));
+}
+
 int main(int argc, char **argv) {
 
   ::testing::InitGoogleTest(&argc, argv);
