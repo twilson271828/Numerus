@@ -1090,6 +1090,74 @@ TEST_F(BigIntTest, PrecisionDoublingSqrtAdversarialAndLarge) {
   EXPECT_EQ(BigInt::sqrt_bigint(BigInt("-18446744073709551616")), BigInt("NaN"));
 }
 
+TEST_F(BigIntTest, BurnikelZieglerDivisionAdversarialAndLarge) {
+  auto verify_div = [](const BigInt &u, const BigInt &d) {
+    divmod10 dm = u.div(d);
+    EXPECT_EQ(dm.quotient * d + dm.remainder, u);
+    EXPECT_LT(dm.remainder.abs(), d.abs());
+    if (dm.remainder != BigInt(0L)) {
+      EXPECT_EQ(dm.remainder.get_sign(), u.get_sign());
+    }
+  };
+
+  auto make_pat = [](size_t digits, int mult, int offset) {
+    std::string s;
+    s.reserve(digits);
+    for (size_t i = 0; i < digits; ++i) {
+      s.push_back(static_cast<char>('1' + ((i * mult + offset) % 9)));
+    }
+    return BigInt(s);
+  };
+
+  // Multi-level BZ recursion (1 level, multi-block t > 2, Karatsuba, and NTT-backed)
+  verify_div(make_pat(4000, 7, 1), make_pat(2000, 3, 2));
+  verify_div(make_pat(10000, 5, 3), make_pat(3500, 7, 4));
+  verify_div(make_pat(40000, 3, 5), make_pat(20000, 5, 1));
+  verify_div(make_pat(80000, 7, 2), make_pat(35000, 3, 6));
+
+  // Adversarial all-9s / power-of-10 patterns triggering a1 == b1 and overshoot add-backs
+  BigInt d_adv = BigInt("1" + std::string(2500, '0')) +
+                 BigInt(std::string(1250, '9'));
+  BigInt u_adv(std::string(5000, '9'));
+  verify_div(u_adv, d_adv);
+
+  // Exact multiple, multiple - 1, and multiple + 1 for > 2,000d divisor
+  BigInt d_exact = make_pat(2500, 7, 3);
+  BigInt q_exact = make_pat(2600, 5, 1);
+  BigInt prod = d_exact * q_exact;
+  {
+    divmod10 dm = prod.div(d_exact);
+    EXPECT_EQ(dm.quotient, q_exact);
+    EXPECT_EQ(dm.remainder, BigInt(0L));
+  }
+  {
+    divmod10 dm = (prod - BigInt(1L)).div(d_exact);
+    EXPECT_EQ(dm.quotient, q_exact - BigInt(1L));
+    EXPECT_EQ(dm.remainder, d_exact - BigInt(1L));
+  }
+  {
+    divmod10 dm = (prod + BigInt(1L)).div(d_exact);
+    EXPECT_EQ(dm.quotient, q_exact);
+    EXPECT_EQ(dm.remainder, BigInt(1L));
+  }
+
+  // Signed Burnikel-Ziegler division
+  BigInt pos_u = make_pat(6000, 7, 1);
+  BigInt pos_d = make_pat(2500, 3, 4);
+  BigInt neg_u = BigInt(0L) - pos_u;
+  BigInt neg_d = BigInt(0L) - pos_d;
+  verify_div(neg_u, pos_d);
+  verify_div(pos_u, neg_d);
+  verify_div(neg_u, neg_d);
+
+  // 100,000-digit decimal round-trip (exercises Burnikel-Ziegler in to_string())
+  std::string s100k = "9" + std::string(33333, '0') + "123456789" +
+                      std::string(33333, '9') + "7" + std::string(33323, '0') +
+                      "3";
+  BigInt b100k(s100k);
+  EXPECT_EQ(b100k.to_string(), s100k);
+}
+
 int main(int argc, char **argv) {
 
   ::testing::InitGoogleTest(&argc, argv);

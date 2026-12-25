@@ -16,6 +16,7 @@ using u128 = unsigned __int128;
 constexpr uint64_t POW10_19 = 10000000000000000000ULL; // 10^19 < 2^64
 constexpr size_t DIGITS_PER_CHUNK = 19;
 constexpr size_t KARATSUBA_THRESHOLD = 48; // limbs (~925 decimal digits)
+constexpr size_t BZ_THRESHOLD = 80;        // limbs (~1,540 decimal digits)
 constexpr size_t NTT_THRESHOLD = 1600;     // limbs (~30,800 decimal digits)
 constexpr size_t NTT_MAX_LEN = size_t(1) << 23; // 2^23 chunks (~20M decimal digits/operand)
 
@@ -708,9 +709,9 @@ std::vector<uint64_t> mul_limbs(std::span<const uint64_t> a,
 }
 
 // Knuth's Algorithm D (TAOCP Vol. 2, 4.3.1) in base 2^64.
-// Assumes b is non-empty.
+// Assumes d is non-empty.
 std::pair<std::vector<uint64_t>, std::vector<uint64_t>>
-divmod_limbs(std::span<const uint64_t> u, std::span<const uint64_t> d) {
+divmod_knuth(std::span<const uint64_t> u, std::span<const uint64_t> d) {
   u = trim_span(u);
   d = trim_span(d);
 
@@ -841,6 +842,205 @@ divmod_limbs(std::span<const uint64_t> u, std::span<const uint64_t> d) {
   trim_limbs(q);
   trim_limbs(r);
   return {std::move(q), std::move(r)};
+}
+
+std::span<const uint64_t> slice_span(std::span<const uint64_t> a, size_t offset,
+                                     size_t count) {
+  if (offset >= a.size()) {
+    return {};
+  }
+  const size_t avail = std::min(count, a.size() - offset);
+  return trim_span(a.subspan(offset, avail));
+}
+
+// Computes (hi << (64 * shift_limbs)) | lo, assuming lo.size() <= shift_limbs.
+std::vector<uint64_t> combine_limbs(std::span<const uint64_t> hi,
+                                    std::span<const uint64_t> lo,
+                                    size_t shift_limbs) {
+  hi = trim_span(hi);
+  lo = trim_span(lo);
+  if (hi.empty()) {
+    return std::vector<uint64_t>(lo.begin(), lo.end());
+  }
+  std::vector<uint64_t> res(shift_limbs + hi.size(), 0);
+  if (!lo.empty()) {
+    std::copy(lo.begin(), lo.end(), res.begin());
+  }
+  std::copy(hi.begin(), hi.end(),
+            res.begin() + static_cast<std::ptrdiff_t>(shift_limbs));
+  trim_limbs(res);
+  return res;
+}
+
+size_t bit_length_limbs(std::span<const uint64_t> a) {
+  a = trim_span(a);
+  if (a.empty()) {
+    return 0;
+  }
+  return (a.size() - 1) * 64 +
+         (64 - static_cast<size_t>(std::countl_zero(a.back())));
+}
+
+std::pair<std::vector<uint64_t>, std::vector<uint64_t>>
+bz_div3n2n(std::span<const uint64_t> a, std::span<const uint64_t> b, size_t n);
+
+// Burnikel-Ziegler Algorithm 1 (D_{2n/1n}):
+// b has exactly n limbs with MSB set; a < B^n * b.
+std::pair<std::vector<uint64_t>, std::vector<uint64_t>>
+bz_div2n1n(std::span<const uint64_t> a, std::span<const uint64_t> b, size_t n) {
+  a = trim_span(a);
+  if (a.empty()) {
+    return {{}, {}};
+  }
+  if ((n & 1U) != 0 || n < BZ_THRESHOLD) {
+    return divmod_knuth(a, b);
+  }
+  const size_t k = n >> 1;
+  const auto a4 = slice_span(a, 0, k);
+  const auto a123 = slice_span(a, k, 3 * k);
+
+  auto [q1, r1] = bz_div3n2n(a123, b, k);
+  auto r1_a4 = combine_limbs(r1, a4, k);
+  auto [q2, r] = bz_div3n2n(r1_a4, b, k);
+
+  return {combine_limbs(q1, q2, k), std::move(r)};
+}
+
+// Burnikel-Ziegler Algorithm 2 (D_{3n/2n}):
+// b = [b1, b2] has exactly 2n limbs with MSB set; a = [a1, a2, a3] has <= 3n
+// limbs with [a1, a2] < b.
+std::pair<std::vector<uint64_t>, std::vector<uint64_t>>
+bz_div3n2n(std::span<const uint64_t> a, std::span<const uint64_t> b, size_t n) {
+  a = trim_span(a);
+  if (a.empty()) {
+    return {{}, {}};
+  }
+  const auto b1 = b.subspan(n, n);
+  const auto b2 = trim_span(b.subspan(0, n));
+
+  const auto a3 = slice_span(a, 0, n);
+  const auto a12 = slice_span(a, n, 2 * n);
+  const auto a1 = slice_span(a, 2 * n, n);
+
+  std::vector<uint64_t> qhat;
+  std::vector<uint64_t> r1;
+  if (compare_limbs(a1, b1) < 0) {
+    auto qr = bz_div2n1n(a12, b1, n);
+    qhat = std::move(qr.first);
+    r1 = std::move(qr.second);
+  } else {
+    // a1 == b1: qhat = B^n - 1, r1 = a2 + b1
+    qhat.assign(n, std::numeric_limits<uint64_t>::max());
+    const auto a2 = slice_span(a, n, n);
+    r1 = add_limbs(a2, b1);
+  }
+
+  auto d_prod = mul_limbs(qhat, b2);
+  auto r_pos = combine_limbs(r1, a3, n);
+
+  std::vector<uint64_t> r;
+  if (compare_limbs(r_pos, d_prod) >= 0) {
+    r = sub_limbs(r_pos, d_prod);
+  } else {
+    // qhat overshot by 1 or 2; add back b until remainder is non-negative
+    auto deficit = sub_limbs(d_prod, r_pos);
+    while (true) {
+      sub_u64_inplace(qhat, 1ULL);
+      if (compare_limbs(b, deficit) >= 0) {
+        r = sub_limbs(b, deficit);
+        break;
+      }
+      sub_assign_limbs(deficit, b);
+    }
+  }
+  trim_limbs(qhat);
+  trim_limbs(r);
+  return {std::move(qhat), std::move(r)};
+}
+
+// Burnikel-Ziegler Algorithm 3 (arbitrary r-by-s limb division).
+// Assumes u >= d and d.size() >= BZ_THRESHOLD.
+std::pair<std::vector<uint64_t>, std::vector<uint64_t>>
+divmod_burnikel_ziegler(std::span<const uint64_t> u,
+                        std::span<const uint64_t> d) {
+  const size_t s = d.size();
+
+  // Pick m = 2^k such that j = ceil(s / m) < BZ_THRESHOLD, then n = j * m.
+  size_t m = 1;
+  while ((s + m - 1) / m >= BZ_THRESHOLD) {
+    m <<= 1;
+  }
+  const size_t j = (s + m - 1) / m;
+  const size_t n = j * m;
+
+  // Normalize divisor to exactly 64 * n bits (MSB of b_norm[n - 1] set).
+  const size_t sigma = 64 * n - bit_length_limbs(d);
+  auto b_norm = shl_limbs_bits(d, sigma);
+  auto a_norm = shl_limbs_bits(u, sigma);
+
+  size_t t = std::max<size_t>(2, (a_norm.size() + n - 1) / n);
+  const auto top_block = slice_span(a_norm, (t - 1) * n, n);
+  if (compare_limbs(top_block, b_norm) >= 0) {
+    ++t;
+  }
+
+  // Initial Z = [A_{t-1}, A_{t-2}] < B^n * b_norm
+  std::vector<uint64_t> z;
+  const size_t z_off = (t - 2) * n;
+  if (z_off < a_norm.size()) {
+    z.assign(a_norm.begin() + static_cast<std::ptrdiff_t>(z_off), a_norm.end());
+  }
+
+  std::vector<uint64_t> q((t - 1) * n, 0);
+  std::vector<uint64_t> r;
+
+  for (size_t i = t - 1; i-- > 0;) {
+    auto [qi, ri] = bz_div2n1n(z, b_norm, n);
+    if (!qi.empty()) {
+      std::copy(qi.begin(), qi.end(),
+                q.begin() + static_cast<std::ptrdiff_t>(i * n));
+    }
+    if (i > 0) {
+      const auto ai_prev = slice_span(a_norm, (i - 1) * n, n);
+      z = combine_limbs(ri, ai_prev, n);
+    } else {
+      r = shr_limbs_bits(ri, sigma);
+    }
+  }
+
+  trim_limbs(q);
+  trim_limbs(r);
+  return {std::move(q), std::move(r)};
+}
+
+std::pair<std::vector<uint64_t>, std::vector<uint64_t>>
+divmod_limbs(std::span<const uint64_t> u, std::span<const uint64_t> d) {
+  u = trim_span(u);
+  d = trim_span(d);
+
+  if (u.empty()) {
+    return {{}, {}};
+  }
+  const int cmp = compare_limbs(u, d);
+  if (cmp < 0) {
+    return {{}, std::vector<uint64_t>(u.begin(), u.end())};
+  }
+  if (cmp == 0) {
+    return {{1ULL}, {}};
+  }
+  if (d.size() == 1) {
+    uint64_t rem = 0;
+    auto q = div_u64(u, d[0], rem);
+    std::vector<uint64_t> r;
+    if (rem != 0) {
+      r.push_back(rem);
+    }
+    return {std::move(q), std::move(r)};
+  }
+  if (d.size() >= BZ_THRESHOLD && (u.size() - d.size()) >= BZ_THRESHOLD / 2) {
+    return divmod_burnikel_ziegler(u, d);
+  }
+  return divmod_knuth(u, d);
 }
 
 // Cached powers of 10^(19 * 2^k) for divide-and-conquer decimal conversion
