@@ -39,6 +39,7 @@ endif()
 add_subdirectory(src)
 add_subdirectory(include)
 add_subdirectory(tests)
+add_subdirectory(docs)
 
 add_test(NAME BigIntUnitTest COMMAND BigIntUnitTest)
 set_target_properties(BigIntUnitTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/testbin")
