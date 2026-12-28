@@ -72,6 +72,7 @@ For very large operands (above `1,600` base-2^64 limbs, or ~30,800 decimal digit
 ### Optional
 
 * **Doxygen** (and **Graphviz** `dot` for class/dependency graphs) — required for the `docs` target.
+* **GMP** (`libgmp-dev`, providing `gmp.h` and `gmpxx.h`) — optional; enables the `BigIntGmpBenchmark` (`benchmark-gmp`) comparison suite.
 * **gcovr** — required only when `-DNUMERUS_ENABLE_COVERAGE=ON` is enabled for the `coverage` target.
 
 ### Installing Dependencies (Ubuntu / Debian)
@@ -124,6 +125,14 @@ Or invoke the benchmark binary directly with CLI options:
 
 ```bash
 ./build/testbin/BigIntBenchmark --filter mul/ --quick --csv
+```
+
+If `libgmp-dev` is installed, you can also run the side-by-side Numerus vs. GMP benchmark suite:
+
+```bash
+cmake --build build --target benchmark-gmp
+# Or directly with CLI options:
+./build/testbin/BigIntGmpBenchmark --filter mul/ --quick --csv
 ```
 
 ## Generating API Documentation (Doxygen)

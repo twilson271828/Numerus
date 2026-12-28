@@ -32,6 +32,31 @@ add_custom_target(benchmark
     COMMENT "Running BigInt speed benchmarks"
 )
 
+find_path(GMPXX_INCLUDE_DIR gmpxx.h)
+find_library(GMP_LIBRARY gmp)
+find_library(GMPXX_LIBRARY gmpxx)
+
+if(GMPXX_INCLUDE_DIR AND GMP_LIBRARY AND GMPXX_LIBRARY)
+    add_executable(BigIntGmpBenchmark BigIntGmpBenchmark.cpp)
+
+    target_include_directories(BigIntGmpBenchmark PRIVATE ${GMPXX_INCLUDE_DIR})
+    target_link_libraries(BigIntGmpBenchmark
+     PRIVATE
+      BigInt
+      ${GMPXX_LIBRARY}
+      ${GMP_LIBRARY})
+
+    target_compile_options(BigIntGmpBenchmark PRIVATE -Wall -Wextra)
+
+    set_target_properties(BigIntGmpBenchmark PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/testbin")
+
+    add_custom_target(benchmark-gmp
+        COMMAND $<TARGET_FILE:BigIntGmpBenchmark>
+        DEPENDS BigIntGmpBenchmark
+        COMMENT "Running Numerus vs GMP speed benchmarks"
+    )
+endif()
+
 add_custom_command(TARGET BigIntUnitTest POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_CURRENT_SOURCE_DIR}/testdata
