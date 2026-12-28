@@ -135,6 +135,34 @@ cmake --build build --target benchmark-gmp
 ./build/testbin/BigIntGmpBenchmark --filter mul/ --quick --csv
 ```
 
+### Benchmark Results: Numerus vs. GMP 6.2.1
+
+Measured in Release mode (`-O3`, OpenMP enabled for large NTTs) on x86-64 Linux with GCC 11.4.0 against GMP 6.2.1 (`mpz_class`). All outputs are verified bit-for-bit against GMP before timing.
+
+| Category | Benchmark | Numerus (Median) | GMP 6.2.1 (Median) | Numerus / GMP |
+|---|---|---:|---:|---:|
+| **Add / Sub** | `add/100d` / `sub/100d` | 34.5 ns / 38.1 ns | 24.7 ns / 28.0 ns | 1.39x / 1.36x |
+| | `add/10000d` / `sub/10000d` | 461 ns / 740 ns | 182 ns / 184 ns | 2.53x / 4.01x |
+| | `add/100000d` / `sub/100000d` | 4.57 us / 8.72 us | 1.66 us / 1.61 us | 2.76x / 5.41x |
+| | `pre_inc/10000d` (`++x`) | 3.65 ns | 3.19 ns | **1.15x** |
+| **Compare** | `eq_equal/10000d` / `lt_equal/10000d` | 157.7 ns / 157.2 ns | 148.8 ns / 148.3 ns | **1.06x** |
+| **Multiply** | `mul/100d` / `500d` / `1000d` | 64.1 ns / 619 ns / 2.23 us | 37.4 ns / 393 ns / 1.23 us | 1.57x–1.82x |
+| | `mul/4000d` / `10000d` / `25000d` | 24.4 us / 126 us / 603 us | 9.91 us / 35.8 us / 130 us | 2.46x–4.64x |
+| | `mul/100000d` | 2.20 ms | 869 us | 2.53x |
+| | `sqr/100000d` | 1.25 ms | 614 us | 2.03x |
+| | `mul_unbal` (100k x 1k) | 255 us | 118 us | 2.17x |
+| | **`mul/1000000d`** | **14.23 ms** | **11.70 ms** | **1.22x** |
+| **Division** | `div_long/1000d` / `100000d` | 625 ns / 61.7 us | 172 ns / 15.3 us | 3.63x / 4.04x |
+| | `divmod/1000d_by_500d` | 1.56 us | 670 ns | 2.32x |
+| | `divmod/5000d_by_2500d` | 36.3 us | 9.37 us | 3.87x |
+| | `divmod/20000d_by_10000d` | 372 us | 85.3 us | 4.36x |
+| | `divmod/100000d_by_50000d` | 3.86 ms | 864 us | 4.47x |
+| **Sqrt** | `sqrt/100d` / `1000d` | 488 ns / 2.82 us | 119 ns / 509 ns | 4.09x / 5.53x |
+| | `sqrt/5000d` / `20000d` / `100000d` | 64.2 us / 576 us / 5.17 ms | 4.32 us / 42.6 us / 499 us | 10.4x–14.9x |
+| **Decimal** | `parse_str/100d` / `1000d` | 221 ns / 2.66 us | 176 ns / 2.19 us | **1.21x–1.26x** |
+| | `parse_str/10000d` / `100000d` / `1000000d` | 95.9 us / 4.89 ms / 72.1 ms | 47.7 us / 1.33 ms / 29.8 ms | 2.01x–3.67x |
+| | `to_string/100d` / `10000d` / `100000d` | 440 ns / 491 us / 15.4 ms | 277 ns / 83.6 us / 2.75 ms | 1.59x–5.87x |
+
 ## Generating API Documentation (Doxygen)
 
 ```bash
